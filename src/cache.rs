@@ -216,15 +216,16 @@ impl TranslationCache {
 
     pub fn counts(&self) -> Result<(usize, usize)> {
         let conn = self.0.lock().map_err(|_| anyhow!("缓存锁已损坏"))?;
-        let translated = conn.query_row(
+        let translated: i64 = conn.query_row(
             "SELECT COUNT(*) FROM cache WHERE NOT ignored AND translation IS NOT NULL",
             [],
             |r| r.get(0),
         )?;
-        let total = conn.query_row("SELECT COUNT(*) FROM cache WHERE NOT ignored", [], |r| {
-            r.get(0)
-        })?;
-        Ok((translated, total))
+        let total: i64 =
+            conn.query_row("SELECT COUNT(*) FROM cache WHERE NOT ignored", [], |r| {
+                r.get(0)
+            })?;
+        Ok((translated.try_into()?, total.try_into()?))
     }
 }
 
