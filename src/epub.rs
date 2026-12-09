@@ -360,6 +360,23 @@ pub fn accept_markup_translation(original: &str, translated: &str) -> Result<Str
     bail!("译文破坏了 HTML 占位符")
 }
 
+// Context fallback can split across a still-open inline element. A fragment
+// with the same ordered tokens preserves its incoming/outgoing nesting state;
+// the caller still validates the complete reconstructed paragraph.
+pub fn accept_markup_fragment(original: &str, translated: &str) -> Result<String> {
+    let normalized = normalize_markup_tokens(translated);
+    let tokens = markup_token_regex();
+    if tokens
+        .find_iter(original)
+        .map(|m| m.as_str())
+        .eq(tokens.find_iter(&normalized).map(|m| m.as_str()))
+    {
+        return Ok(normalized);
+    }
+    // A self-contained fragment retains the normal reorder / repair behavior.
+    accept_markup_translation(original, &normalized)
+}
+
 fn ensure_markup_tokens(original: &str, translated: &str) -> Result<()> {
     let pattern = markup_token_regex();
     let mut expected = pattern

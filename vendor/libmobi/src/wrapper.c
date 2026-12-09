@@ -90,33 +90,36 @@ int et_mobi_to_epub(const char *input, const char *output, char *error, size_t e
 }
 
 #ifdef _WIN32
-#include <windows.h>
-
-/* Convert a wide-character string to a heap-allocated UTF-8 string.
-   Returns NULL on failure.  Caller must free() the result. */
-static char *et_wide_to_utf8(const wchar_t *wide) {
-    int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, NULL, 0, NULL, NULL);
-    if (len <= 0) return NULL;
-    char *buf = (char *)malloc((size_t)len);
-    if (!buf) return NULL;
-    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, buf, len, NULL, NULL) == 0) {
-        free(buf);
-        return NULL;
-    }
-    return buf;
+/* miniz's filename API uses the active Windows ANSI code page. Give it a
+   callback over a wide-opened file instead; the wrapper owns this handle. */
+static size_t et_zip_write(void *opaque, mz_uint64 offset, const void *buffer, size_t size) {
+    FILE *file = (FILE *)opaque;
+    if (offset > 0x7fffffffffffffffULL) return 0;
+    if (_ftelli64(file) != (mz_int64)offset && _fseeki64(file, (mz_int64)offset, SEEK_SET)) return 0;
+    return fwrite(buffer, 1, size, file);
 }
 
 int et_mobi_to_epub_w(const wchar_t *input, const wchar_t *output, char *error, size_t error_size) {
-    char *input_u8 = et_wide_to_utf8(input);
-    char *output_u8 = et_wide_to_utf8(output);
-    if (!input_u8 || !output_u8) {
-        free(input_u8);
-        free(output_u8);
-        return fail(error, error_size, "libmobi: path conversion failed");
+    FILE *file = _wfopen(input, L"rb");
+    if (!file) return fail(error, error_size, "libmobi: cannot open input");
+    FILE *dest = _wfopen(output, L"wb");
+    if (!dest) {
+        fclose(file);
+        return fail(error, error_size, "libmobi: cannot create EPUB");
     }
-    int result = et_mobi_to_epub(input_u8, output_u8, error, error_size);
-    free(input_u8);
-    free(output_u8);
+    mz_zip_archive zip;
+    memset(&zip, 0, sizeof(zip));
+    zip.m_pWrite = et_zip_write;
+    zip.m_pIO_opaque = dest;
+    int result;
+    if (!mz_zip_writer_init(&zip, 0)) {
+        fclose(file);
+        result = fail(error, error_size, "libmobi: cannot initialize EPUB");
+    } else {
+        result = convert_open(file, &zip, error, error_size);
+    }
+    if (fclose(dest) != 0 && !result) result = fail(error, error_size, "libmobi: cannot finalize EPUB");
+    if (result) _wremove(output);
     return result;
 }
 #endif

@@ -353,3 +353,19 @@ mod tests {
         assert_eq!(fs::read_to_string(output).unwrap(), "book");
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn embedded_converter_opens_native_unicode_paths_before_parsing() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("书📖");
+    fs::create_dir(&dir).unwrap();
+    let input = dir.join("書籍📚.mobi");
+    fs::write(&input, b"deliberately not a MOBI book").unwrap();
+    let error = mobi_to_epub_file(&input, &dir.join("结果.epub")).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot load document"),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+}

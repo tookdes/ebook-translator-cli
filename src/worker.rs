@@ -17,7 +17,7 @@ use crate::{
     cache::{Paragraph, TranslationCache},
     config::{Config, MAX_CONCURRENCY},
     engine::{ApiError, Engine},
-    epub::accept_markup_translation,
+    epub::{accept_markup_fragment, accept_markup_translation},
     glossary::Glossary,
 };
 
@@ -388,7 +388,10 @@ impl TranslationWorker {
         let mut translated_parts = Vec::new();
 
         while let Some(piece) = pending.pop_front() {
-            match self.translate_piece_with(runtime, &piece).await {
+            match self
+                .translate_piece_with(runtime, &piece, piece != paragraph.original)
+                .await
+            {
                 Ok(translated) => translated_parts.push(translated),
                 Err(error) if classify_error(&error) == ErrorKind::ContextOverflow => {
                     let Some((left, right)) = split_protected_text(&piece) else {
@@ -415,7 +418,12 @@ impl TranslationWorker {
         })
     }
 
-    async fn translate_piece_with(&self, runtime: &EngineRuntime, source: &str) -> Result<String> {
+    async fn translate_piece_with(
+        &self,
+        runtime: &EngineRuntime,
+        source: &str,
+        is_fragment: bool,
+    ) -> Result<String> {
         let original = self.glossary.apply(source);
         let has_markup = source.contains("{{etm_");
         let has_glossary = original.contains("{{etg_");
@@ -430,7 +438,12 @@ impl TranslationWorker {
                 }
                 Err(error) => return Err(error),
             };
-            match accept_markup_translation(source, &restored) {
+            let accept = if is_fragment {
+                accept_markup_fragment
+            } else {
+                accept_markup_translation
+            };
+            match accept(source, &restored) {
                 Ok(translation) => return Ok(translation),
                 Err(error) if attempt == 0 && has_markup => {
                     self.message(format!("  模型损坏 HTML 占位符，自动重试一次: {error}"));
@@ -457,11 +470,11 @@ impl TranslationWorker {
     ) -> Result<String> {
         let config = &runtime.engine.config;
         for attempt in 1..=config.max_retries.max(1) {
-            runtime.limiter.acquire(&self.stopped).await?;
             let permit = tokio::select! {
                 permit = runtime.semaphore.acquire() => permit?,
                 _ = self.wait_until_stopped() => bail!("翻译批次已停止"),
             };
+            runtime.limiter.acquire(&self.stopped).await?;
             if self.stopped.load(Ordering::Relaxed) {
                 drop(permit);
                 bail!("翻译批次已停止");
@@ -476,10 +489,10 @@ impl TranslationWorker {
                     Err(anyhow!("翻译批次已停止"))
                 }
             };
-            drop(permit);
             match translated {
                 Ok(result) if !result.trim().is_empty() => return Ok(result),
                 Ok(_) => {
+                    drop(permit);
                     let allowed = config.max_retries.clamp(1, 2);
                     if attempt >= allowed {
                         bail!("API 返回空译文");
@@ -499,9 +512,6 @@ impl TranslationWorker {
                         _ => config.max_retries,
                     }
                     .max(1);
-                    if attempt >= allowed {
-                        return Err(error);
-                    }
                     let retry_after = error
                         .chain()
                         .find_map(|x| x.downcast_ref::<ApiError>())
@@ -519,6 +529,10 @@ impl TranslationWorker {
                         .unwrap_or_else(|| base.mul_f64(rand::rng().random_range(0.5..1.5)));
                     if kind == ErrorKind::RateLimit {
                         runtime.limiter.defer(wait).await;
+                    }
+                    drop(permit);
+                    if attempt >= allowed {
+                        return Err(error);
                     }
                     self.sleep_or_stop(wait).await?;
                 }
@@ -817,6 +831,25 @@ mod tests {
         assert_eq!(format!("{left}{right}"), protected);
         assert!(!left.ends_with("{{etm_o_"));
         assert!(!right.starts_with("00000}}"));
+    }
+
+    #[test]
+    fn split_fallback_preserves_tags_spanning_chunks() {
+        for original in [
+            "{{etm_o_00000}}first half. second half{{etm_c_00000}}",
+            "{{etm_o_00000}}{{etm_o_00001}}first half. second half{{etm_c_00001}}{{etm_c_00000}}",
+        ] {
+            let (left, right) = split_protected_text(original).unwrap();
+            assert!(accept_markup_translation(&left, &left).is_err());
+            let a = accept_markup_fragment(&left, &left.replace("first", "第一")).unwrap();
+            let b = accept_markup_fragment(&right, &right.replace("second", "第二")).unwrap();
+            let combined = format!("{a}\n{b}");
+            assert_eq!(
+                accept_markup_translation(original, &combined).unwrap(),
+                combined
+            );
+            assert!(accept_markup_fragment(&left, &left.replace("{{etm_o_00000}}", "")).is_err());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1161,7 +1194,7 @@ mod tests {
                 base_url: "http://127.0.0.1:9/v1".into(),
                 model: "mock".into(),
                 concurrency: 1,
-                request_interval: 0.0,
+                request_interval: 10.0,
                 ..Default::default()
             },
         );
@@ -1179,12 +1212,15 @@ mod tests {
             Glossary::default(),
         );
         let held = worker.engine.semaphore.acquire().await.unwrap();
+        let next = *worker.engine.limiter.next.lock().await;
 
         let result = tokio::time::timeout(Duration::from_secs(1), async {
             let (result, _) = tokio::join!(
                 worker.translate_one_with(&worker.engine, "text", "translate"),
                 async {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    // A queued request must not claim a pacing slot before dispatch.
+                    assert_eq!(*worker.engine.limiter.next.lock().await, next);
                     worker.stopped.store(true, Ordering::Relaxed);
                 }
             );
