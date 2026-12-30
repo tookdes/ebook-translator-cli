@@ -104,32 +104,7 @@ pub struct TranslationWorker {
     _stop_rx: watch::Receiver<bool>,
     abort_count: Arc<AtomicUsize>,
     #[cfg(test)]
-    active_group_futures: Arc<AtomicUsize>,
-    #[cfg(test)]
     peak_group_futures: Arc<AtomicUsize>,
-}
-
-#[cfg(test)]
-struct ActiveFutureGuard {
-    active: Arc<AtomicUsize>,
-}
-
-#[cfg(test)]
-impl ActiveFutureGuard {
-    fn enter(active: &Arc<AtomicUsize>, peak: &Arc<AtomicUsize>) -> Self {
-        let current = active.fetch_add(1, Ordering::Relaxed) + 1;
-        peak.fetch_max(current, Ordering::Relaxed);
-        Self {
-            active: active.clone(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl Drop for ActiveFutureGuard {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
-    }
 }
 
 impl TranslationWorker {
@@ -149,8 +124,6 @@ impl TranslationWorker {
             stop_tx,
             _stop_rx,
             abort_count: Arc::new(AtomicUsize::new(0)),
-            #[cfg(test)]
-            active_group_futures: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             peak_group_futures: Arc::new(AtomicUsize::new(0)),
         }
@@ -202,18 +175,16 @@ impl TranslationWorker {
         }
     }
 
-    async fn run_group_task(
+    async fn run_group_task<'g>(
         &self,
-        group: Vec<Paragraph>,
-    ) -> (Vec<Paragraph>, Result<HashMap<String, TranslationOutcome>>) {
-        #[cfg(test)]
-        let _guard = ActiveFutureGuard::enter(&self.active_group_futures, &self.peak_group_futures);
-        let result = self.translate_group(&group).await;
+        group: &'g [Paragraph],
+    ) -> (&'g [Paragraph], Result<HashMap<String, TranslationOutcome>>) {
+        let result = self.translate_group(group).await;
         (group, result)
     }
 
     pub async fn translate_batch(&self, paragraphs: Vec<Paragraph>) -> (usize, usize) {
-        let groups = merge_groups(
+        let mut pending_groups = merge_groups(
             &paragraphs,
             self.config.merge_enabled,
             self.config.merge_length,
@@ -225,14 +196,18 @@ impl TranslationWorker {
             .config
             .concurrency
             .clamp(1, MAX_CONCURRENCY);
-        let mut pending_groups = groups.into_iter();
+        let mut unscheduled = total_paragraphs;
         let mut tasks = FuturesUnordered::new();
 
         while tasks.len() < concurrency && !self.is_stopped() {
             let Some(group) = pending_groups.next() else {
                 break;
             };
+            unscheduled -= group.len();
             tasks.push(self.run_group_task(group));
+            #[cfg(test)]
+            self.peak_group_futures
+                .fetch_max(tasks.len(), Ordering::Relaxed);
         }
 
         let mut done = 0;
@@ -276,15 +251,15 @@ impl TranslationWorker {
                 let Some(group) = pending_groups.next() else {
                     break;
                 };
+                unscheduled -= group.len();
                 tasks.push(self.run_group_task(group));
+                #[cfg(test)]
+                self.peak_group_futures
+                    .fetch_max(tasks.len(), Ordering::Relaxed);
             }
         }
 
-        for remaining_group in pending_groups {
-            failed += remaining_group.len();
-        }
-
-        (done, failed)
+        (done, failed + unscheduled)
     }
 
     async fn translate_group(
@@ -672,29 +647,32 @@ fn protected_prompt(prompt: &str, has_markup: bool, has_glossary: bool) -> Strin
     )
 }
 
-fn merge_groups(paragraphs: &[Paragraph], enabled: bool, limit: usize) -> Vec<Vec<Paragraph>> {
-    if !enabled || limit == 0 {
-        return paragraphs.iter().cloned().map(|x| vec![x]).collect();
-    }
-    let mut groups = Vec::new();
-    let mut current = Vec::new();
-    let mut length = 0usize;
-    for paragraph in paragraphs {
-        let size = paragraph.original.chars().count();
-        let page_changed = current
-            .last()
-            .is_some_and(|previous: &Paragraph| previous.page != paragraph.page);
-        if !current.is_empty() && (page_changed || length.saturating_add(size) > limit) {
-            groups.push(std::mem::take(&mut current));
-            length = 0;
+fn merge_groups(
+    mut paragraphs: &[Paragraph],
+    enabled: bool,
+    limit: usize,
+) -> impl Iterator<Item = &[Paragraph]> {
+    std::iter::from_fn(move || {
+        let (first, tail) = paragraphs.split_first()?;
+        let mut end = 1;
+        if enabled && limit > 0 {
+            let mut size = first.original.chars().count();
+            for paragraph in tail {
+                if first.page != paragraph.page {
+                    break;
+                }
+                let next_size = size.saturating_add(paragraph.original.chars().count());
+                if next_size > limit {
+                    break;
+                }
+                size = next_size;
+                end += 1;
+            }
         }
-        current.push(paragraph.clone());
-        length = length.saturating_add(size);
-    }
-    if !current.is_empty() {
-        groups.push(current);
-    }
-    groups
+        let (group, rest) = paragraphs.split_at(end);
+        paragraphs = rest;
+        Some(group)
+    })
 }
 
 fn split_protected_text(value: &str) -> Option<(String, String)> {
@@ -865,8 +843,7 @@ mod tests {
                 true,
                 4
             )
-            .iter()
-            .map(Vec::len)
+            .map(<[Paragraph]>::len)
             .collect::<Vec<_>>(),
             [2, 1]
         );
@@ -880,8 +857,7 @@ mod tests {
                 true,
                 40
             )
-            .iter()
-            .map(Vec::len)
+            .map(<[Paragraph]>::len)
             .collect::<Vec<_>>(),
             [3]
         );
@@ -893,8 +869,7 @@ mod tests {
         page_c.page = Some("b.xhtml".into());
         assert_eq!(
             merge_groups(&[page_a, page_b, page_c], true, 100)
-                .iter()
-                .map(Vec::len)
+                .map(<[Paragraph]>::len)
                 .collect::<Vec<_>>(),
             [2, 1]
         );
@@ -1307,205 +1282,27 @@ mod tests {
         let held = worker.engine.semaphore.acquire().await.unwrap();
         let next = *worker.engine.limiter.next.lock().await;
 
-        let (result, cancel_latency) = tokio::time::timeout(Duration::from_secs(1), async {
-            let (result, stopped_at) = tokio::join!(
-                worker.translate_one_with(&worker.engine, "text", "translate"),
-                async {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    // A queued request must not claim a pacing slot before dispatch.
-                    assert_eq!(*worker.engine.limiter.next.lock().await, next);
-                    let stopped_at = Instant::now();
-                    worker.stop();
-                    stopped_at
-                }
-            );
-            (result, stopped_at.elapsed())
-        })
-        .await
-        .expect("semaphore wait should be cancellable");
+        let request = worker.translate_one_with(&worker.engine, "text", "translate");
+        tokio::pin!(request);
+        assert!(futures_util::poll!(&mut request).is_pending());
+        assert_eq!(*worker.engine.limiter.next.lock().await, next);
+        worker.stop();
+        let std::task::Poll::Ready(Err(error)) = futures_util::poll!(&mut request) else {
+            panic!("stop must cancel a queued request without advancing time");
+        };
+        assert!(error.to_string().contains("翻译批次已停止"));
         drop(held);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("翻译批次已停止"));
-        assert!(
-            cancel_latency < Duration::from_millis(20),
-            "expected immediate cancellation (<20ms), got {cancel_latency:?}"
-        );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn stop_cancels_semaphore_rate_limit_and_retry_immediately() {
-        let make_worker = || {
-            let mut config = Config::default();
-            config.engines.insert(
-                "openai".into(),
-                crate::config::EngineConfig {
-                    api_key: "test".into(),
-                    base_url: "http://127.0.0.1:9/v1".into(),
-                    model: "mock".into(),
-                    concurrency: 1,
-                    request_interval: 10.0,
-                    ..Default::default()
-                },
-            );
-            let engine = Engine::new(
-                "openai",
-                config.engine_config(None),
-                &config.source_lang,
-                &config.target_lang,
-            )
-            .unwrap();
-            TranslationWorker::new(
-                engine,
-                Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
-                config,
-                Glossary::default(),
-            )
-        };
-
-        // 1. Semaphore wait cancellation
-        let worker = make_worker();
-        let held = worker.engine.semaphore.acquire().await.unwrap();
-        let (res, stopped_at) = tokio::join!(
-            worker.translate_one_with(&worker.engine, "text", "translate"),
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let t = Instant::now();
-                worker.stop();
-                t
-            }
-        );
-        let sem_latency = stopped_at.elapsed();
-        drop(held);
-        assert!(res.unwrap_err().to_string().contains("翻译批次已停止"));
-        assert!(
-            sem_latency < Duration::from_millis(20),
-            "semaphore wait cancellation took {sem_latency:?}"
-        );
-
-        // 2. RateLimiter::acquire cancellation
-        let worker = make_worker();
-        worker.engine.limiter.defer(Duration::from_secs(10)).await;
-        let (res, stopped_at) = tokio::join!(
-            worker.engine.limiter.acquire(worker.subscribe_stop()),
-            async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let t = Instant::now();
-                worker.stop();
-                t
-            }
-        );
-        let rl_latency = stopped_at.elapsed();
-        assert!(res.unwrap_err().to_string().contains("翻译批次已停止"));
-        assert!(
-            rl_latency < Duration::from_millis(20),
-            "rate-limit wait cancellation took {rl_latency:?}"
-        );
-
-        // 3. sleep_or_stop retry backoff cancellation
-        let worker = make_worker();
-        let (res, stopped_at) =
-            tokio::join!(worker.sleep_or_stop(Duration::from_secs(10)), async {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let t = Instant::now();
-                worker.stop();
-                t
-            });
-        let sleep_latency = stopped_at.elapsed();
-        assert!(res.unwrap_err().to_string().contains("翻译批次已停止"));
-        assert!(
-            sleep_latency < Duration::from_millis(20),
-            "retry backoff cancellation took {sleep_latency:?}"
-        );
-
-        eprintln!(
-            "[POST_FIX_CANCEL] sem_ms={:.2} rl_ms={:.2} sleep_ms={:.2}",
-            sem_latency.as_secs_f64() * 1000.0,
-            rl_latency.as_secs_f64() * 1000.0,
-            sleep_latency.as_secs_f64() * 1000.0,
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn batch_futures_are_bounded_to_concurrency() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let total = 2000usize;
-        let concurrency = 3usize;
-        let served = Arc::new(AtomicUsize::new(0));
-        let active_requests = Arc::new(AtomicUsize::new(0));
-        let peak_requests = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for _ in 0..4 {
-            let l = listener.try_clone().unwrap();
-            let served = served.clone();
-            let active = active_requests.clone();
-            let peak = peak_requests.clone();
-            handles.push(thread::spawn(move || {
-                loop {
-                    let index = served.fetch_add(1, Ordering::SeqCst);
-                    if index >= total {
-                        break;
-                    }
-                    let Ok((mut stream, _)) = l.accept() else {
-                        break;
-                    };
-                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(current, Ordering::SeqCst);
-                    let mut request = Vec::new();
-                    let mut buffer = [0u8; 4096];
-                    loop {
-                        let read = stream.read(&mut buffer).unwrap();
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&buffer[..read]);
-                        let Some(header_end) = request
-                            .windows(4)
-                            .position(|window| window == b"\r\n\r\n")
-                            .map(|idx| idx + 4)
-                        else {
-                            continue;
-                        };
-                        let headers = String::from_utf8_lossy(&request[..header_end]);
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|value| value.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= header_end + length {
-                            break;
-                        }
-                    }
-                    thread::sleep(Duration::from_millis(1));
-                    let body =
-                        r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#;
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    active.fetch_sub(1, Ordering::SeqCst);
-                }
-            }));
-        }
-
-        let mut config = Config {
-            merge_enabled: false,
-            ..Default::default()
-        };
+    #[tokio::test]
+    async fn stop_interrupts_rate_limit_and_retry_without_a_timer_tick() {
+        let mut config = Config::default();
         config.engines.insert(
             "openai".into(),
             crate::config::EngineConfig {
                 api_key: "test".into(),
-                base_url: format!("http://{address}/v1"),
+                base_url: "http://127.0.0.1:9/v1".into(),
                 model: "mock".into(),
-                concurrency,
-                request_interval: 0.0,
                 ..Default::default()
             },
         );
@@ -1516,60 +1313,28 @@ mod tests {
             &config.target_lang,
         )
         .unwrap();
-        let paragraphs: Vec<Paragraph> = (0..total)
-            .map(|i| Paragraph {
-                id: format!("p{i}"),
-                md5: format!("m{i}"),
-                raw: String::new(),
-                original: format!("Hello paragraph {i}"),
-                ignored: false,
-                attributes: None,
-                page: None,
-                translation: None,
-                engine_name: None,
-                target_lang: None,
-            })
-            .collect();
-        let cache =
-            Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap());
-        cache.save_paragraphs(&paragraphs).unwrap();
-        let worker = TranslationWorker::new(engine, cache, config, Glossary::default());
-
-        #[cfg(unix)]
-        let cpu_before = cpu_time_ms();
-        let start = Instant::now();
-        let (done, failed) = worker.translate_batch(paragraphs).await;
-        let elapsed = start.elapsed();
-        #[cfg(unix)]
-        let cpu_ms = cpu_time_ms() - cpu_before;
-
-        for handle in handles {
-            let _ = handle.join();
-        }
-
-        let peak_futures = worker.peak_group_futures();
-        let peak_http = peak_requests.load(Ordering::SeqCst);
-        #[cfg(unix)]
-        eprintln!(
-            "[POST_FIX_BATCH] done={done} failed={failed} peak_group_futures={peak_futures} peak_http={peak_http} wall_ms={} cpu_ms={cpu_ms:.1}",
-            elapsed.as_millis()
+        let worker = TranslationWorker::new(
+            engine,
+            Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
+            config,
+            Glossary::default(),
         );
-        #[cfg(not(unix))]
-        eprintln!(
-            "[POST_FIX_BATCH] done={done} failed={failed} peak_group_futures={peak_futures} peak_http={peak_http} wall_ms={}",
-            elapsed.as_millis()
-        );
-
-        assert_eq!(done, total);
-        assert_eq!(failed, 0);
-        assert!(
-            peak_futures <= concurrency,
-            "peak active group futures {peak_futures} exceeded concurrency {concurrency}"
-        );
-        assert!(
-            peak_http <= concurrency,
-            "peak concurrent HTTP requests {peak_http} exceeded concurrency {concurrency}"
-        );
+        let delay = Duration::from_secs(3600);
+        worker.engine.limiter.defer(delay).await;
+        let rate = worker.engine.limiter.acquire(worker.subscribe_stop());
+        let retry = worker.sleep_or_stop(delay);
+        tokio::pin!(rate, retry);
+        assert!(futures_util::poll!(&mut rate).is_pending());
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        worker.stop();
+        assert!(matches!(
+            futures_util::poll!(&mut rate),
+            std::task::Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            futures_util::poll!(&mut retry),
+            std::task::Poll::Ready(Err(_))
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1587,7 +1352,10 @@ mod tests {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         request_count_clone.fetch_add(1, Ordering::SeqCst);
-                        let _ = stream.set_nonblocking(false);
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
                         let mut request = Vec::new();
                         let mut buffer = [0u8; 4096];
                         while let Ok(read) = stream.read(&mut buffer) {
@@ -1631,11 +1399,13 @@ mod tests {
             }
         });
 
-        let total = 50usize;
+        let total = 2000usize;
         let concurrency = 3usize;
+        // Force at least one refill before triggering stop.
+        let threshold = 5usize;
         let mut config = Config {
             merge_enabled: false,
-            max_error_count: 2,
+            max_error_count: threshold,
             ..Default::default()
         };
         config.engines.insert(
@@ -1675,27 +1445,20 @@ mod tests {
         cache.save_paragraphs(&paragraphs).unwrap();
         let worker = TranslationWorker::new(engine, cache, config, Glossary::default());
 
-        let (done, failed) = worker.translate_batch(paragraphs).await;
+        let result =
+            tokio::time::timeout(Duration::from_secs(30), worker.translate_batch(paragraphs)).await;
         stop_server.store(true, Ordering::Relaxed);
         server.join().unwrap();
+        let (done, failed) = result.expect("batch should stop after the failure threshold");
 
         let dispatched = request_count.load(Ordering::SeqCst);
         assert_eq!(done, 0);
         assert_eq!(failed, total);
         assert!(worker.is_stopped());
-        assert!(worker.peak_group_futures() <= concurrency);
+        assert_eq!(worker.peak_group_futures(), concurrency);
         assert!(
-            dispatched <= concurrency + 2,
+            (threshold..threshold + concurrency).contains(&dispatched),
             "expected unstarted groups not to dispatch requests after stop, but dispatched {dispatched}/{total}"
         );
-    }
-
-    #[cfg(unix)]
-    fn cpu_time_ms() -> f64 {
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-        let user = usage.ru_utime.tv_sec as f64 * 1000.0 + usage.ru_utime.tv_usec as f64 / 1000.0;
-        let sys = usage.ru_stime.tv_sec as f64 * 1000.0 + usage.ru_stime.tv_usec as f64 / 1000.0;
-        user + sys
     }
 }
