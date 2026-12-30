@@ -3,6 +3,7 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::Path,
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -408,7 +409,9 @@ fn ensure_markup_tokens(original: &str, translated: &str) -> Result<()> {
 }
 
 pub fn normalize_markup_tokens(value: &str) -> String {
-    let pattern = Regex::new(r"\{\{\s*etm\s*_\s*([ocn])\s*_\s*((?:\d\s*)+)\}\}").unwrap();
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    let pattern = PATTERN
+        .get_or_init(|| Regex::new(r"\{\{\s*etm\s*_\s*([ocn])\s*_\s*((?:\d\s*)+)\}\}").unwrap());
     pattern
         .replace_all(value, |capture: &Captures<'_>| {
             let digits = capture[2]
@@ -466,8 +469,9 @@ pub fn repair_markup_tokens(original: &str, translated: &str) -> Option<String> 
     Some(output)
 }
 
-fn markup_token_regex() -> Regex {
-    Regex::new(r"\{\{etm_(o|c|n)_(\d+)\}\}").unwrap()
+fn markup_token_regex() -> &'static Regex {
+    static PATTERN: OnceLock<Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| Regex::new(r"\{\{etm_(o|c|n)_(\d+)\}\}").unwrap())
 }
 
 impl Rules {
@@ -958,7 +962,7 @@ fn restore_markup(
 ) -> Result<String> {
     let original = tokenize(node, rules, keep_ids)?;
     let translated = normalize_markup_tokens(translated);
-    validate_markup_tokens(&original, &translated)?;
+    ensure_markup_tokens(&original, &translated)?;
     let mut literals = HashMap::new();
     fn collect(
         node: &NodeRef<'_>,
@@ -1002,7 +1006,7 @@ fn restore_markup(
         }
     }
     collect(node, rules, keep_ids, &mut 0, &mut literals);
-    let token = Regex::new(r"\{\{etm_[ocn]_\d+\}\}")?;
+    let token = markup_token_regex();
     let mut output = String::new();
     let mut end = 0;
     for found in token.find_iter(&translated) {
@@ -1195,7 +1199,8 @@ fn interleave_line_breaks(
     position: &str,
     config: &Config,
 ) -> Option<String> {
-    let breaks = Regex::new(r"(?i)<br\s*/?>").unwrap();
+    static BREAKS: OnceLock<Regex> = OnceLock::new();
+    let breaks = BREAKS.get_or_init(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
     let original = node.inner_html();
     let original_lines = breaks.split(&original).collect::<Vec<_>>();
     let translated_lines = breaks.split(translated).collect::<Vec<_>>();
@@ -1226,7 +1231,9 @@ fn interleave_line_breaks(
 }
 
 fn balanced_fragment(value: &str) -> bool {
-    let tags = Regex::new(r"(?is)<\s*(/?)\s*([A-Za-z][\w:-]*)\b[^>]*>").unwrap();
+    static TAGS: OnceLock<Regex> = OnceLock::new();
+    let tags =
+        TAGS.get_or_init(|| Regex::new(r"(?is)<\s*(/?)\s*([A-Za-z][\w:-]*)\b[^>]*>").unwrap());
     let mut stack = Vec::new();
     for capture in tags.captures_iter(value) {
         let name = capture[2].to_ascii_lowercase();
@@ -1751,17 +1758,29 @@ pub fn is_non_translatable(text: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    Regex::new(r"(?i)^(?:https?://|www\.)\S+$")
-        .unwrap()
+    static URL: OnceLock<Regex> = OnceLock::new();
+    static ISBN: OnceLock<Regex> = OnceLock::new();
+    static CAPTION: OnceLock<Regex> = OnceLock::new();
+    static NUMERIC: OnceLock<Regex> = OnceLock::new();
+    URL.get_or_init(|| Regex::new(r"(?i)^(?:https?://|www\.)\S+$").unwrap())
         .is_match(value)
-        || Regex::new(r"(?i)^ISBN(?:-1[03])?\s*:?\s*[0-9X][0-9X\-\s]{8,}$")
-            .unwrap()
+        || ISBN
+            .get_or_init(|| {
+                Regex::new(r"(?i)^ISBN(?:-1[03])?\s*:?\s*[0-9X][0-9X\-\s]{8,}$").unwrap()
+            })
             .is_match(value)
-        || Regex::new(r"(?i)^(?:Figure|Fig\.?|Table)\s*[:#.]?\s*[A-Z0-9]+(?:[.\-][A-Z0-9]+)*[.:]?$")
-            .unwrap()
+        || CAPTION
+            .get_or_init(|| {
+                Regex::new(
+                    r"(?i)^(?:Figure|Fig\.?|Table)\s*[:#.]?\s*[A-Z0-9]+(?:[.\-][A-Z0-9]+)*[.:]?$",
+                )
+                .unwrap()
+            })
             .is_match(value)
         || (value.chars().any(|character| character.is_ascii_digit())
-            && Regex::new(r"^[\d,.\-+eE\s%]+$").unwrap().is_match(value))
+            && NUMERIC
+                .get_or_init(|| Regex::new(r"^[\d,.\-+eE\s%]+$").unwrap())
+                .is_match(value))
 }
 
 fn parse_set(value: &str) -> HashSet<String> {
@@ -2495,5 +2514,50 @@ mod tests {
         assert!(opf.contains("New author"));
         assert!(ncx.contains("New chapter"));
         assert!(meta.title_uid.is_some());
+    }
+
+    #[test]
+    fn cached_regex_helpers_are_consistent_across_repeated_calls() {
+        let config = Config::default();
+        let rules = Rules::new(&config).unwrap();
+        let doc = Document::from("<p>Line <em>one</em><br/>Line <b>two</b></p>");
+        let selection = doc.select_single("p");
+        let node = &selection.nodes()[0];
+
+        for _ in 0..5 {
+            assert!(is_non_translatable("https://example.com/book"));
+            assert!(is_non_translatable("ISBN-13: 978-0-306-40615-7"));
+            assert!(is_non_translatable("Figure 2.1:"));
+            assert!(is_non_translatable("1,234.50%"));
+            assert!(!is_non_translatable("Regular paragraph with 42 words."));
+            assert!(!is_non_translatable("..."));
+
+            assert_eq!(
+                normalize_markup_tokens("{{ etm _ o _ 0 0 0 0 1 }}hi{{ etm_c_00001 }}"),
+                "{{etm_o_00001}}hi{{etm_c_00001}}"
+            );
+
+            let restored = restore_markup(
+                node,
+                "第一{{ etm_o_00000 }}行{{etm_c_00000}}{{ etm_n_00001 }}第二{{etm_o_00002}}行{{etm_c_00002}}",
+                &rules,
+                false,
+            )
+            .unwrap();
+            assert_eq!(restored, "第一<em>行</em><br>第二<b>行</b>");
+
+            let interleaved =
+                interleave_line_breaks(node, "第一<em>行</em><br>第二<b>行</b>", "below", &config)
+                    .unwrap();
+            assert!(interleaved.contains("Line <em>one</em><br><span class=\"et-translation\""));
+            assert!(interleaved.contains("Line <b>two</b><br><span class=\"et-translation\""));
+        }
+    }
+
+    #[test]
+    fn markup_token_regex_reuses_static_instance() {
+        let first = markup_token_regex();
+        let second = markup_token_regex();
+        assert!(std::ptr::eq(first, second));
     }
 }
