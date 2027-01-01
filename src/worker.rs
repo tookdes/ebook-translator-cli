@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rand::RngExt;
 use regex::Regex;
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::sync::{Mutex, RwLock, Semaphore, watch};
 
 use crate::{
     cache::{Paragraph, TranslationCache},
@@ -94,7 +94,19 @@ impl RateLimiter {
     }
 }
 
+/// Dropping a Tokio blocking task's join handle does not stop its SQLite transaction.
+/// One fence per book keeps Ctrl+C and timeout from racing already-submitted commits.
+#[derive(Clone, Default)]
+pub struct CacheWrites(Arc<RwLock<()>>);
+
+impl CacheWrites {
+    pub async fn drain(&self) {
+        drop(self.0.write().await);
+    }
+}
+
 pub struct TranslationWorker {
+    writes: CacheWrites,
     engine: EngineRuntime,
     fallback: Vec<EngineRuntime>,
     cache: Arc<TranslationCache>,
@@ -116,6 +128,7 @@ impl TranslationWorker {
     ) -> Self {
         let (stop_tx, _stop_rx) = watch::channel(false);
         Self {
+            writes: CacheWrites::default(),
             engine: EngineRuntime::new(engine),
             fallback: Vec::new(),
             cache,
@@ -127,6 +140,11 @@ impl TranslationWorker {
             #[cfg(test)]
             peak_group_futures: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn with_cache_writes(mut self, writes: CacheWrites) -> Self {
+        self.writes = writes;
+        self
     }
 
     pub fn with_fallback(mut self, engine: Engine) -> Self {
@@ -363,9 +381,13 @@ impl TranslationWorker {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| anyhow!("合并翻译缺少段落或返回空译文"))?;
         let cache = self.cache.clone();
-        tokio::task::spawn_blocking(move || cache.update_translations(&updates))
-            .await
-            .context("缓存写入任务异常结束")?
+        let pending = self.writes.0.clone().read_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _pending = pending;
+            cache.update_translations(&updates)
+        })
+        .await
+        .context("缓存写入任务异常结束")?
     }
 
     fn parse_merged_response(
@@ -1466,7 +1488,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn persist_translations_does_not_block_sibling_async_futures_while_sqlite_locked() {
+    async fn cancelled_book_can_drain_pending_sqlite_write_without_blocking_executor() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("cache.db");
         let paragraph = Paragraph {
@@ -1526,24 +1548,18 @@ mod tests {
         )]);
 
         let paragraphs = [paragraph];
-        let persist_and_sibling = tokio::time::timeout(Duration::from_secs(2), async {
-            let (persist_result, sibling_progressed) = tokio::join!(
-                worker.persist_translations(&paragraphs, &translations),
-                async {
-                    tokio::task::yield_now().await;
-                    release_tx.send(()).unwrap();
-                    true
-                }
-            );
-            (persist_result, sibling_progressed)
-        })
-        .await;
-        let _ = locker.join();
-
-        let (persist_result, sibling_progressed) = persist_and_sibling
-            .expect("sibling async future must run and release the SQLite lock without stalling");
-        assert!(sibling_progressed);
-        persist_result.unwrap();
+        {
+            let persist = worker.persist_translations(&paragraphs, &translations);
+            tokio::pin!(persist);
+            assert!(futures_util::poll!(&mut persist).is_pending());
+            // A timeout or Ctrl+C drops the caller here, not the queued SQLite write.
+        }
+        let drain = worker.writes.drain();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        release_tx.send(()).unwrap();
+        drain.await;
+        locker.join().unwrap();
 
         let rows = cache.all().unwrap();
         assert_eq!(rows.len(), 1);

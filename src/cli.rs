@@ -26,7 +26,7 @@ use crate::{
     },
     fsutil::replace,
     glossary::Glossary,
-    worker::TranslationWorker,
+    worker::{CacheWrites, TranslationWorker},
 };
 
 const SUPPORTED: &[&str] = &[
@@ -224,6 +224,7 @@ async fn run_inner(args: Args) -> Result<i32> {
     let mut produced_outputs = Vec::new();
     for book in books {
         let stem = book.file_stem().and_then(|x| x.to_str()).unwrap_or("book");
+        let writes = CacheWrites::default();
         let result = tokio::select! {
             result = translate_book(
                 &book,
@@ -232,9 +233,10 @@ async fn run_inner(args: Args) -> Result<i32> {
                 &config,
                 &glossary,
                 &args,
-                (&progress, &mut produced_outputs),
+                (&progress, &mut produced_outputs, &writes),
             ) => result,
             _ = tokio::time::sleep(Duration::from_secs(14400)) => {
+                writes.drain().await;
                 progress.println(format!("  处理超时（14400 秒），跳过: {stem}"));
                 log("ERROR", &format!("处理超时: {}", book.display()));
                 failed += 1;
@@ -242,8 +244,9 @@ async fn run_inner(args: Args) -> Result<i32> {
                 continue;
             }
             _ = tokio::signal::ctrl_c() => {
+                writes.drain().await;
                 progress.finish_and_clear();
-                eprintln!("翻译被中断，进度已保存");
+                eprintln!("翻译被中断；下次将从已提交的缓存继续");
                 return Ok(130);
             }
         };
@@ -352,9 +355,9 @@ async fn translate_book(
     config: &Config,
     glossary: &Glossary,
     args: &Args,
-    state: (&ProgressBar, &mut Vec<PathBuf>),
+    state: (&ProgressBar, &mut Vec<PathBuf>, &CacheWrites),
 ) -> Result<bool> {
-    let (progress, produced_outputs) = state;
+    let (progress, produced_outputs, writes) = state;
     let input_format = extension(input);
     if !SUPPORTED.contains(&input_format.as_str()) {
         return Ok(false);
@@ -463,7 +466,8 @@ async fn translate_book(
             &config.target_lang,
         )?;
         let mut worker =
-            TranslationWorker::new(engine, cache.clone(), config.clone(), glossary.clone());
+            TranslationWorker::new(engine, cache.clone(), config.clone(), glossary.clone())
+                .with_cache_writes(writes.clone());
         let mut fallback_names = vec!["deeplx", "deepx"];
         fallback_names.retain(|name| *name != config.engine);
         for name in fallback_names {
@@ -1219,7 +1223,7 @@ mod tests {
                 },
                 &Glossary::default(),
                 &review_args,
-                (&progress, &mut produced),
+                (&progress, &mut produced, &CacheWrites::default()),
             )
             .await
             .unwrap()
@@ -1294,7 +1298,7 @@ mod tests {
                 &config,
                 &Glossary::default(),
                 &args,
-                (&progress, &mut produced),
+                (&progress, &mut produced, &CacheWrites::default()),
             )
             .await
             .unwrap()
