@@ -207,8 +207,10 @@ async fn run_inner(args: Args) -> Result<i32> {
     } else {
         bail!("除 --review-export 外必须提供输出目录");
     };
-    let glossary = Glossary::load(&config.glossary_path, &config.glossary)
-        .map_err(|x| anyhow!("配置错误: {x:#}"))?;
+    let glossary = Arc::new(
+        Glossary::load(&config.glossary_path, &config.glossary)
+            .map_err(|x| anyhow!("配置错误: {x:#}"))?,
+    );
     if args.output_format != "epub" && args.review_export.is_none() {
         find_ebook_convert(&config.ebook_convert_path)?;
     }
@@ -353,7 +355,7 @@ async fn translate_book(
     output_dir: Option<&Path>,
     output_format: &str,
     config: &Config,
-    glossary: &Glossary,
+    glossary: &Arc<Glossary>,
     args: &Args,
     state: (&ProgressBar, &mut Vec<PathBuf>, &CacheWrites),
 ) -> Result<bool> {
@@ -1221,7 +1223,7 @@ mod tests {
                     cache_enabled: false,
                     ..Default::default()
                 },
-                &Glossary::default(),
+                &Arc::new(Glossary::default()),
                 &review_args,
                 (&progress, &mut produced, &CacheWrites::default()),
             )
@@ -1296,7 +1298,7 @@ mod tests {
                 Some(&output_dir),
                 "epub",
                 &config,
-                &Glossary::default(),
+                &Arc::new(Glossary::default()),
                 &args,
                 (&progress, &mut produced, &CacheWrites::default()),
             )

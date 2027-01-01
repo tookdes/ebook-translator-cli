@@ -124,7 +124,7 @@ impl TranslationWorker {
         engine: Engine,
         cache: Arc<TranslationCache>,
         config: Config,
-        glossary: Glossary,
+        glossary: impl Into<Arc<Glossary>>,
     ) -> Self {
         let (stop_tx, _stop_rx) = watch::channel(false);
         Self {
@@ -133,7 +133,7 @@ impl TranslationWorker {
             fallback: Vec::new(),
             cache,
             config: Arc::new(config),
-            glossary: Arc::new(glossary),
+            glossary: glossary.into(),
             stop_tx,
             _stop_rx,
             abort_count: Arc::new(AtomicUsize::new(0)),
@@ -338,16 +338,24 @@ impl TranslationWorker {
             .into());
         }
 
-        let protected = group
+        let protected_texts = group
             .iter()
-            .map(|paragraph| {
-                serde_json::json!({
-                    "id": paragraph.id,
-                    "text": self.glossary.apply(&paragraph.original),
-                })
+            .map(|paragraph| self.glossary.apply(&paragraph.original))
+            .collect::<Vec<_>>();
+        #[derive(serde::Serialize)]
+        struct TranslationUnit<'a> {
+            id: &'a str,
+            text: &'a str,
+        }
+        let payload = group
+            .iter()
+            .zip(&protected_texts)
+            .map(|(paragraph, text)| TranslationUnit {
+                id: &paragraph.id,
+                text,
             })
             .collect::<Vec<_>>();
-        let original = serde_json::to_string(&protected)?;
+        let original = serde_json::to_string(&payload)?;
         let prompt = format!(
             "{}\n\nThe user input is a JSON array of translation units. Return ONLY a valid JSON array with exactly the same ids, each exactly once, in any order, using objects of the form {{\"id\":\"...\",\"text\":\"translated text\"}}. Do not merge, split, omit, invent, or rename ids. Preserve immutable HTML/glossary tokens exactly.",
             self.prompt_for(&self.engine.engine)
@@ -355,7 +363,7 @@ impl TranslationWorker {
         let response = self
             .translate_one_with(&self.engine, &original, &prompt)
             .await?;
-        self.parse_merged_response(group, &response, &self.engine.engine.name)
+        self.parse_merged_response(group, &protected_texts, &response, &self.engine.engine.name)
     }
 
     async fn persist_translations(
@@ -393,9 +401,11 @@ impl TranslationWorker {
     fn parse_merged_response(
         &self,
         group: &[Paragraph],
+        protected_texts: &[String],
         response: &str,
         engine_name: &str,
     ) -> Result<HashMap<String, TranslationOutcome>> {
+        debug_assert_eq!(group.len(), protected_texts.len());
         let value: serde_json::Value = serde_json::from_str(response.trim())?;
         let items = value
             .as_array()
@@ -429,12 +439,11 @@ impl TranslationWorker {
             }
         }
         let mut translations = HashMap::new();
-        for paragraph in group {
+        for (paragraph, protected) in group.iter().zip(protected_texts) {
             let translated = raw
                 .remove(&paragraph.id)
                 .ok_or_else(|| anyhow!("合并译文缺少 id: {}", paragraph.id))?;
-            let protected = self.glossary.apply(&paragraph.original);
-            let restored = self.glossary.restore(&protected, translated.trim())?;
+            let restored = self.glossary.restore(protected, translated.trim())?;
             let text = accept_markup_translation(&paragraph.original, &restored)?;
             translations.insert(
                 paragraph.id.clone(),
