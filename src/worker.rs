@@ -112,7 +112,7 @@ impl TranslationWorker {
         engine: Engine,
         cache: Arc<TranslationCache>,
         config: Config,
-        glossary: Arc<Glossary>,
+        glossary: impl Into<Arc<Glossary>>,
     ) -> Self {
         let (stop_tx, _stop_rx) = watch::channel(false);
         Self {
@@ -120,7 +120,7 @@ impl TranslationWorker {
             fallback: Vec::new(),
             cache,
             config: Arc::new(config),
-            glossary,
+            glossary: glossary.into(),
             stop_tx,
             _stop_rx,
             abort_count: Arc::new(AtomicUsize::new(0)),
@@ -324,14 +324,17 @@ impl TranslationWorker {
             .iter()
             .map(|paragraph| self.glossary.apply(&paragraph.original))
             .collect::<Vec<_>>();
+        #[derive(serde::Serialize)]
+        struct TranslationUnit<'a> {
+            id: &'a str,
+            text: &'a str,
+        }
         let payload = group
             .iter()
             .zip(&protected_texts)
-            .map(|(paragraph, text)| {
-                serde_json::json!({
-                    "id": paragraph.id,
-                    "text": text,
-                })
+            .map(|(paragraph, text)| TranslationUnit {
+                id: &paragraph.id,
+                text,
             })
             .collect::<Vec<_>>();
         let original = serde_json::to_string(&payload)?;
@@ -999,7 +1002,7 @@ mod tests {
             engine,
             Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
             config,
-            Arc::new(Glossary::default()),
+            Glossary::default(),
         );
         let paragraph = Paragraph {
             id: "a".into(),
@@ -1114,7 +1117,7 @@ mod tests {
             engine,
             Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
             config,
-            Arc::new(Glossary::default()),
+            Glossary::default(),
         );
         let result = worker
             .translate_group(&[
@@ -1241,8 +1244,7 @@ mod tests {
             &config.target_lang,
         )
         .unwrap();
-        let worker =
-            TranslationWorker::new(engine, cache.clone(), config, Arc::new(Glossary::default()));
+        let worker = TranslationWorker::new(engine, cache.clone(), config, Glossary::default());
 
         assert!(worker.translate_group(&paragraphs).await.is_err());
         server.join().unwrap();
@@ -1284,7 +1286,7 @@ mod tests {
             engine,
             Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
             config,
-            Arc::new(Glossary::default()),
+            Glossary::default(),
         );
         let held = worker.engine.semaphore.acquire().await.unwrap();
         let next = *worker.engine.limiter.next.lock().await;
@@ -1324,7 +1326,7 @@ mod tests {
             engine,
             Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap()),
             config,
-            Arc::new(Glossary::default()),
+            Glossary::default(),
         );
         let delay = Duration::from_secs(3600);
         worker.engine.limiter.defer(delay).await;
@@ -1450,7 +1452,7 @@ mod tests {
         let cache =
             Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap());
         cache.save_paragraphs(&paragraphs).unwrap();
-        let worker = TranslationWorker::new(engine, cache, config, Arc::new(Glossary::default()));
+        let worker = TranslationWorker::new(engine, cache, config, Glossary::default());
 
         let result =
             tokio::time::timeout(Duration::from_secs(30), worker.translate_batch(paragraphs)).await;

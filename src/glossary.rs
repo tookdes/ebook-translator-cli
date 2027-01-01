@@ -52,7 +52,7 @@ impl Glossary {
         let tokens = pairs
             .iter()
             .enumerate()
-            .map(|(i, _)| format!("{{{{etg_{digest_prefix}_{i:06}}}}}",))
+            .map(|(i, _)| format!("{{{{etg_{digest_prefix}_{i:06}}}}}"))
             .collect::<Vec<_>>();
         let token_pattern = (!pairs.is_empty())
             .then(|| {
@@ -152,13 +152,18 @@ impl Glossary {
             let Ok(index) = digits.parse::<usize>() else {
                 continue;
             };
-            let Some((_, actual)) = counts.get_mut(&index) else {
+            let Some((expected, actual)) = counts.get_mut(&index) else {
                 continue;
             };
             if token_digits(&self.tokens[index]) != digits {
                 continue;
             }
             *actual += 1;
+            // Never expand more target text than the source requested. Keep counting
+            // for deterministic lowest-index diagnostics below.
+            if *actual > *expected {
+                continue;
+            }
             output.push_str(&translated[last_end..full.start()]);
             output.push_str(&self.pairs[index].1);
             last_end = full.end();
@@ -377,6 +382,20 @@ mod tests {
             glossary.restore("{{etg_unknown}}", "clean").unwrap(),
             "clean"
         );
+    }
+
+    #[test]
+    fn restore_keeps_unicode_and_replacement_metacharacters_literal() {
+        let glossary = Glossary::load(
+            Path::new(""),
+            &[("Alpha".into(), "猫$1\\尾".into())].into_iter().collect(),
+        )
+        .unwrap();
+        let protected = glossary.apply("Alpha");
+        let spaced = protected
+            .replace("{{", "{{\u{2003}")
+            .replace("}}", "\u{00a0}}}");
+        assert_eq!(glossary.restore(&protected, &spaced).unwrap(), "猫$1\\尾");
     }
 
     #[test]

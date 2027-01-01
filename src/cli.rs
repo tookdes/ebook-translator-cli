@@ -465,7 +465,7 @@ async fn translate_book(
             &config.target_lang,
         )?;
         let mut worker =
-            TranslationWorker::new(engine, cache.clone(), config.clone(), Arc::clone(glossary));
+            TranslationWorker::new(engine, cache.clone(), config.clone(), glossary.clone());
         let mut fallback_names = vec!["deeplx", "deepx"];
         fallback_names.retain(|name| *name != config.engine);
         for name in fallback_names {
