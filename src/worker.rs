@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rand::RngExt;
 use regex::Regex;
@@ -279,7 +279,7 @@ impl TranslationWorker {
 
             match self.translate_group_once(&chunk).await {
                 Ok(translations) => {
-                    self.persist_translations(&chunk, &translations)?;
+                    self.persist_translations(&chunk, &translations).await?;
                     completed.extend(translations);
                 }
                 Err(error)
@@ -340,7 +340,7 @@ impl TranslationWorker {
         self.parse_merged_response(group, &response, &self.engine.engine.name)
     }
 
-    fn persist_translations(
+    async fn persist_translations(
         &self,
         group: &[Paragraph],
         translations: &HashMap<String, TranslationOutcome>,
@@ -362,7 +362,10 @@ impl TranslationWorker {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| anyhow!("合并翻译缺少段落或返回空译文"))?;
-        self.cache.update_translations(&updates)
+        let cache = self.cache.clone();
+        tokio::task::spawn_blocking(move || cache.update_translations(&updates))
+            .await
+            .context("缓存写入任务异常结束")?
     }
 
     fn parse_merged_response(
@@ -1460,5 +1463,162 @@ mod tests {
             (threshold..threshold + concurrency).contains(&dispatched),
             "expected unstarted groups not to dispatch requests after stop, but dispatched {dispatched}/{total}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn persist_translations_does_not_block_sibling_async_futures_while_sqlite_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let paragraph = Paragraph {
+            id: "p1".into(),
+            md5: "m1".into(),
+            raw: String::new(),
+            original: "Hello".into(),
+            ignored: false,
+            attributes: None,
+            page: Some("chapter.xhtml".into()),
+            translation: None,
+            engine_name: None,
+            target_lang: None,
+        };
+        let cache = Arc::new(TranslationCache::open(&db_path, true).unwrap());
+        cache
+            .save_paragraphs(std::slice::from_ref(&paragraph))
+            .unwrap();
+
+        let mut config = Config::default();
+        config.engines.insert(
+            "openai".into(),
+            crate::config::EngineConfig {
+                api_key: "test".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "mock".into(),
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(
+            "openai",
+            config.engine_config(None),
+            &config.source_lang,
+            &config.target_lang,
+        )
+        .unwrap();
+        let worker = TranslationWorker::new(engine, cache.clone(), config, Glossary::default());
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_path = db_path.clone();
+        let locker = thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&lock_path).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            conn.execute_batch("ROLLBACK;").unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let translations = HashMap::from([(
+            "p1".to_owned(),
+            TranslationOutcome {
+                text: "你好".into(),
+                engine_name: "openai".into(),
+            },
+        )]);
+
+        let paragraphs = [paragraph];
+        let persist_and_sibling = tokio::time::timeout(Duration::from_secs(2), async {
+            let (persist_result, sibling_progressed) = tokio::join!(
+                worker.persist_translations(&paragraphs, &translations),
+                async {
+                    tokio::task::yield_now().await;
+                    release_tx.send(()).unwrap();
+                    true
+                }
+            );
+            (persist_result, sibling_progressed)
+        })
+        .await;
+        let _ = locker.join();
+
+        let (persist_result, sibling_progressed) = persist_and_sibling
+            .expect("sibling async future must run and release the SQLite lock without stalling");
+        assert!(sibling_progressed);
+        persist_result.unwrap();
+
+        let rows = cache.all().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].translation.as_deref(), Some("你好"));
+    }
+
+    #[tokio::test]
+    async fn persist_translations_rejects_missing_or_blank_translations_before_writing() {
+        let paragraph = Paragraph {
+            id: "p1".into(),
+            md5: "m1".into(),
+            raw: String::new(),
+            original: "Hello".into(),
+            ignored: false,
+            attributes: None,
+            page: Some("chapter.xhtml".into()),
+            translation: None,
+            engine_name: None,
+            target_lang: None,
+        };
+        let cache =
+            Arc::new(TranslationCache::open(std::path::Path::new("unused"), false).unwrap());
+        cache
+            .save_paragraphs(std::slice::from_ref(&paragraph))
+            .unwrap();
+
+        let mut config = Config::default();
+        config.engines.insert(
+            "openai".into(),
+            crate::config::EngineConfig {
+                api_key: "test".into(),
+                base_url: "http://127.0.0.1:9/v1".into(),
+                model: "mock".into(),
+                ..Default::default()
+            },
+        );
+        let engine = Engine::new(
+            "openai",
+            config.engine_config(None),
+            &config.source_lang,
+            &config.target_lang,
+        )
+        .unwrap();
+        let worker = TranslationWorker::new(engine, cache.clone(), config, Glossary::default());
+
+        let missing_err = worker
+            .persist_translations(std::slice::from_ref(&paragraph), &HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("合并翻译缺少段落或返回空译文")
+        );
+
+        let blank_err = worker
+            .persist_translations(
+                &[paragraph],
+                &HashMap::from([(
+                    "p1".to_owned(),
+                    TranslationOutcome {
+                        text: "   \n\t ".into(),
+                        engine_name: "openai".into(),
+                    },
+                )]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            blank_err
+                .to_string()
+                .contains("合并翻译缺少段落或返回空译文")
+        );
+
+        let rows = cache.all().unwrap();
+        assert!(rows[0].translation.is_none());
     }
 }
