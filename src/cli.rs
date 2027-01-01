@@ -248,7 +248,7 @@ async fn run_inner(args: Args) -> Result<i32> {
             _ = tokio::signal::ctrl_c() => {
                 writes.drain().await;
                 progress.finish_and_clear();
-                eprintln!("翻译被中断；下次将从已提交的缓存继续");
+                eprintln!("{}", interruption_notice(config.cache_enabled));
                 return Ok(130);
             }
         };
@@ -270,6 +270,14 @@ async fn run_inner(args: Args) -> Result<i32> {
     }
     eprintln!("  用时: {:.1} 分钟\n", start.elapsed().as_secs_f64() / 60.0);
     Ok(if failed > 0 { 1 } else { 0 })
+}
+
+fn interruption_notice(cache_enabled: bool) -> &'static str {
+    if cache_enabled {
+        "翻译被中断；下次将从已提交的缓存继续"
+    } else {
+        "翻译被中断；未启用持久化缓存，本书下次无法从本次中断处续译"
+    }
 }
 
 fn apply_overrides(args: &Args, config: &mut Config) -> Result<()> {
@@ -1031,6 +1039,26 @@ mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
     use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+    #[test]
+    fn interrupt_notice_matches_effective_cache_mode() {
+        for (configured, no_cache) in [(true, false), (false, false), (true, true)] {
+            let persists = configured && !no_cache;
+            let mut argv = vec!["ebook-translator", "input.epub", "output"];
+            if no_cache {
+                argv.push("--no-cache");
+            }
+            let args = Args::try_parse_from(argv).unwrap();
+            let mut config = Config {
+                cache_enabled: configured,
+                ..Default::default()
+            };
+            apply_overrides(&args, &mut config).unwrap();
+            let notice = interruption_notice(config.cache_enabled);
+            assert_eq!(notice.contains("下次将从已提交的缓存继续"), persists);
+            assert_eq!(notice.contains("本书下次无法从本次中断处续译"), !persists);
+        }
+    }
 
     #[test]
     fn python_json_is_sorted_and_spaced_like_python() {
