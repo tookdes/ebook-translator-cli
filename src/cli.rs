@@ -207,8 +207,10 @@ async fn run_inner(args: Args) -> Result<i32> {
     } else {
         bail!("除 --review-export 外必须提供输出目录");
     };
-    let glossary = Glossary::load(&config.glossary_path, &config.glossary)
-        .map_err(|x| anyhow!("配置错误: {x:#}"))?;
+    let glossary = Arc::new(
+        Glossary::load(&config.glossary_path, &config.glossary)
+            .map_err(|x| anyhow!("配置错误: {x:#}"))?,
+    );
     if args.output_format != "epub" && args.review_export.is_none() {
         find_ebook_convert(&config.ebook_convert_path)?;
     }
@@ -350,7 +352,7 @@ async fn translate_book(
     output_dir: Option<&Path>,
     output_format: &str,
     config: &Config,
-    glossary: &Glossary,
+    glossary: &Arc<Glossary>,
     args: &Args,
     state: (&ProgressBar, &mut Vec<PathBuf>),
 ) -> Result<bool> {
@@ -463,7 +465,7 @@ async fn translate_book(
             &config.target_lang,
         )?;
         let mut worker =
-            TranslationWorker::new(engine, cache.clone(), config.clone(), glossary.clone());
+            TranslationWorker::new(engine, cache.clone(), config.clone(), Arc::clone(glossary));
         let mut fallback_names = vec!["deeplx", "deepx"];
         fallback_names.retain(|name| *name != config.engine);
         for name in fallback_names {
@@ -1217,7 +1219,7 @@ mod tests {
                     cache_enabled: false,
                     ..Default::default()
                 },
-                &Glossary::default(),
+                &Arc::new(Glossary::default()),
                 &review_args,
                 (&progress, &mut produced),
             )
@@ -1292,7 +1294,7 @@ mod tests {
                 Some(&output_dir),
                 "epub",
                 &config,
-                &Glossary::default(),
+                &Arc::new(Glossary::default()),
                 &args,
                 (&progress, &mut produced),
             )
