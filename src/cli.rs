@@ -1057,6 +1057,32 @@ mod tests {
             let notice = interruption_notice(config.cache_enabled);
             assert_eq!(notice.contains("下次将从已提交的缓存继续"), persists);
             assert_eq!(notice.contains("本书下次无法从本次中断处续译"), !persists);
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cache.sqlite");
+            let cache = TranslationCache::open(&path, config.cache_enabled).unwrap();
+            let rows = cache_rows(&[ExtractedElement {
+                uid: "u".into(),
+                kind: "body".into(),
+                raw_html: "<p>x</p>".into(),
+                original: "x".into(),
+                ignored: false,
+                page_href: "p.xhtml".into(),
+                signature: "s".into(),
+            }]);
+            cache.save_paragraphs(&rows).unwrap();
+            let batch = [(
+                rows[0].id.clone(),
+                "译文".into(),
+                "mock".into(),
+                "zh".into(),
+            )];
+            cache.update_translations(&batch).unwrap();
+            drop(cache);
+            let reopened = TranslationCache::open(&path, config.cache_enabled).unwrap();
+            let rows = reopened.all().unwrap();
+            let saved = rows.first().and_then(|row| row.translation.as_deref());
+            assert_eq!(saved, persists.then_some("译文"));
         }
     }
 
