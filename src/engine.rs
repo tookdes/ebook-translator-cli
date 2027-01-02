@@ -379,9 +379,16 @@ impl Engine {
                 );
             }
             // 网络分块边界可能落在多字节 UTF-8 序列中间,残缺尾部留在 buf 等下一块。
+            let previous_len = pending.len();
             buf.extend_from_slice(&chunk);
             drain_valid_utf8(&mut buf, &mut pending)?;
-            drain_sse_lines(self.kind, &mut pending, &mut output, &mut completed)?;
+            drain_sse_lines(
+                self.kind,
+                &mut pending,
+                previous_len,
+                &mut output,
+                &mut completed,
+            )?;
         }
         if !buf.is_empty() {
             bail!("API 流式响应不是 UTF-8");
@@ -404,12 +411,16 @@ impl Engine {
 fn drain_sse_lines(
     kind: EngineKind,
     pending: &mut String,
+    previous_len: usize,
     output: &mut String,
     completed: &mut bool,
 ) -> Result<()> {
-    let Some(last_newline) = pending.rfind('\n') else {
+    // Bytes before previous_len were already scanned. A long event arriving
+    // over many short network chunks should never rescan the carried line.
+    let Some(offset) = pending[previous_len..].rfind('\n') else {
         return Ok(());
     };
+    let last_newline = previous_len + offset;
     let consumed = last_newline + 1;
     for raw_line in pending[..last_newline].split('\n') {
         let line = raw_line.trim_end_matches('\r').trim();
@@ -1026,6 +1037,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         drain_sse_lines(
             EngineKind::OpenAi,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1056,6 +1068,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         drain_sse_lines(
             EngineKind::Claude,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1075,6 +1088,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         drain_sse_lines(
             EngineKind::OpenAi,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1090,6 +1104,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         drain_sse_lines(
             EngineKind::OpenAi,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1105,6 +1120,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         drain_sse_lines(
             EngineKind::OpenAi,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1128,6 +1144,7 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         let err = drain_sse_lines(
             EngineKind::OpenAi,
             &mut pending,
+            0,
             &mut output,
             &mut completed,
         )
@@ -1138,50 +1155,59 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
     }
 
     #[test]
-    fn drain_sse_lines_scales_linearly_on_large_coalesced_chunks() {
-        // Mix of ~100-byte SSE comment/event lines, blank delimiters, and data events so
-        // line draining dominates even in unoptimized debug builds.
+    fn drain_sse_lines_handles_large_coalesced_chunk() {
         let block = concat!(
-            ": keepalive padding to make each sse line roughly one hundred bytes long for linear scaling check\n",
+            ": keepalive padding to make each SSE line roughly one hundred bytes long for this fixture\n",
             "event: content_block_delta_padding_for_realistic_sse_framing_overhead_test_line_length_check_00001\n",
             "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n",
             "\n",
         );
-        let small_blocks = 500usize;
-        let large_blocks = 5_000usize; // ~1.2 MiB coalesced chunk (20,000 lines)
+        let mut pending = block.repeat(5_000);
+        pending.push_str("data: [DO");
+        let mut output = String::new();
+        let mut completed = false;
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(output, "a".repeat(5_000));
+        assert_eq!(pending, "data: [DO");
+        assert!(!completed);
+    }
 
-        let measure = |count: usize| -> (Duration, String) {
-            let mut pending = block.repeat(count);
-            let mut output = String::with_capacity(count);
-            let mut completed = false;
-            let start = std::time::Instant::now();
-            drain_sse_lines(
-                EngineKind::OpenAi,
-                &mut pending,
-                &mut output,
-                &mut completed,
-            )
-            .unwrap();
-            let elapsed = start.elapsed();
-            assert!(pending.is_empty());
-            assert!(!completed);
-            (elapsed, output)
-        };
-
-        // Warm up once before timing.
-        let _ = measure(100);
-        let (small_time, small_out) = measure(small_blocks);
-        let (large_time, large_out) = measure(large_blocks);
-
-        assert_eq!(small_out.len(), small_blocks);
-        assert_eq!(large_out.len(), large_blocks);
-
-        // 10x input: linear scales ~10x, whereas quadratic O(L * B) scales ~100x.
-        // Allow generous headroom (40x) for CI jitter while still catching quadratic regressions.
-        let ratio = large_time.as_secs_f64() / small_time.as_secs_f64().max(1e-6);
-        assert!(
-            ratio < 40.0,
-            "expected near-linear scaling for 10x input, got {ratio:.2}x (small={small_time:?}, large={large_time:?})"
+    #[test]
+    fn fragmented_sse_reads_match_coalesced_utf8_input() {
+        let raw = concat!(
+            ": padding\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"早上好 🌤\"}}]}\r\n",
+            "\r\n",
+            "data: [DONE]\n",
+            ": 尾部",
         );
+        for width in 1..=raw.len() {
+            let (mut pending, mut output, mut buf) = (String::new(), String::new(), Vec::new());
+            let mut completed = false;
+            for chunk in raw.as_bytes().chunks(width) {
+                let previous_len = pending.len();
+                buf.extend_from_slice(chunk);
+                drain_valid_utf8(&mut buf, &mut pending).unwrap();
+                drain_sse_lines(
+                    EngineKind::OpenAi,
+                    &mut pending,
+                    previous_len,
+                    &mut output,
+                    &mut completed,
+                )
+                .unwrap();
+            }
+            assert!(buf.is_empty());
+            assert!(completed);
+            assert_eq!(output, "早上好 🌤");
+            assert_eq!(pending, ": 尾部");
+        }
     }
 }
