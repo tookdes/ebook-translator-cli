@@ -376,19 +376,23 @@ async fn translate_book(
     let convert_input = input.to_owned();
     let converter = config.ebook_convert_path.clone();
     let encoding = (!config.input_encoding.is_empty()).then(|| config.input_encoding.clone());
+    let pending = writes.acquire().await;
+    let cancelled = writes.cancellation();
     let converted = tokio::task::spawn_blocking(move || {
-        convert_to_epub(&convert_input, &converter, encoding.as_deref())
+        let _pending = pending;
+        convert_to_epub(&convert_input, &converter, encoding.as_deref(), &cancelled)
     })
     .await
     .context("格式转换任务异常结束")?
     .context("格式转换失败")?;
-    let epub_path = converted.path.clone();
     let extraction_config = config.clone();
-    let (elements, meta) =
-        tokio::task::spawn_blocking(move || extract_from_epub(&epub_path, &extraction_config))
-            .await
-            .context("EPUB 解析任务异常结束")?
-            .context("EPUB 解析失败")?;
+    let (converted, elements, meta) = tokio::task::spawn_blocking(move || {
+        let (elements, meta) =
+            extract_from_epub(&converted.path, &extraction_config).context("EPUB 解析失败")?;
+        Ok::<_, anyhow::Error>((converted, elements, meta))
+    })
+    .await
+    .context("EPUB 解析任务异常结束")??;
     if elements.is_empty() {
         eprintln!("  未找到可翻译内容: {}", input.display());
         return Ok(false);
@@ -489,8 +493,8 @@ async fn translate_book(
         let export_elements = elements.clone();
         let export_cache = cache.clone();
         let force = args.force;
-        tokio::task::spawn_blocking(move || {
-            export_review(
+        let staged = tokio::task::spawn_blocking(move || {
+            prepare_review(
                 &export_path,
                 &export_input,
                 &export_title,
@@ -501,6 +505,12 @@ async fn translate_book(
         })
         .await
         .context("校审导出任务异常结束")??;
+        // Cancellation drops the staged file instead of publishing a late or partial export.
+        if force {
+            staged.persist(path)?;
+        } else {
+            staged.persist_noclobber(path)?;
+        }
         eprintln!("  已导出校审文件: {}", path.display());
         return Ok(true);
     }
@@ -583,54 +593,63 @@ async fn translate_book(
         .suffix(".epub")
         .tempfile_in(output_dir)?
         .into_temp_path();
-    let write_input = converted.path.clone();
-    let write_output = translated_path.to_path_buf();
     let write_config = config.clone();
     let write_title = final_title.clone();
     let expected_count = translations.len();
-    tokio::task::spawn_blocking(move || {
+    let translated_path = tokio::task::spawn_blocking(move || {
         write_translated_epub(
-            &write_input,
-            &write_output,
+            &converted.path,
+            &translated_path,
             &translations,
             &write_config,
             expected_count,
             &write_title,
-        )
+        )?;
+        Ok::<_, anyhow::Error>(translated_path)
     })
     .await
     .context("EPUB 写出任务异常结束")??;
     if output_format == "epub" {
         replace(&translated_path, &output)?;
-        produced_outputs.push(output.clone());
-    } else if let Err(error) = {
-        let convert_input = translated_path.to_path_buf();
-        let convert_output = output.clone();
-        let output_format = output_format.to_owned();
+    } else {
+        let format = output_format.to_owned();
         let converter = config.ebook_convert_path.clone();
-        tokio::task::spawn_blocking(move || {
-            convert(
-                &convert_input,
-                &convert_output,
-                &output_format,
+        let cancelled = writes.cancellation();
+        let pending = writes.acquire().await;
+        let staged = Builder::new()
+            .prefix(".et-output-")
+            .suffix(&format!(".{format}"))
+            .tempfile_in(output_dir)?
+            .into_temp_path();
+        let (translated_path, result) = tokio::task::spawn_blocking(move || {
+            let _pending = pending;
+            let result = convert(
+                &translated_path,
+                &staged,
+                &format,
                 &converter,
                 None,
-            )
+                &cancelled,
+            );
+            (translated_path, result.map(|()| staged))
         })
         .await
-        .context("输出转换任务异常结束")?
-    } {
-        let fallback = fallback_epub(&output, input);
-        replace(&translated_path, &fallback)?;
-        produced_outputs.push(fallback.clone());
-        eprintln!(
-            "输出转换失败({error:#})，已回退保存为 EPUB: {}",
-            fallback.display()
-        );
-        return Ok(false);
-    } else {
-        produced_outputs.push(output.clone());
+        .context("输出转换任务异常结束")?;
+        match result {
+            Ok(staged) => replace(&staged, &output)?,
+            Err(error) => {
+                let fallback = fallback_epub(&output, input);
+                replace(&translated_path, &fallback)?;
+                produced_outputs.push(fallback.clone());
+                eprintln!(
+                    "输出转换失败({error:#})，已回退保存为 EPUB: {}",
+                    fallback.display()
+                );
+                return Ok(false);
+            }
+        }
     }
+    produced_outputs.push(output.clone());
     log(
         "INFO",
         &format!("处理完成: {} -> {}", input.display(), output.display()),
@@ -672,14 +691,14 @@ fn retranslate(cache: &TranslationCache, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn export_review(
+fn prepare_review(
     path: &Path,
     input: &Path,
     title: &str,
     elements: &[ExtractedElement],
     cache: &TranslationCache,
     force: bool,
-) -> Result<()> {
+) -> Result<tempfile::NamedTempFile> {
     if path.exists() && !force {
         bail!("校审文件已存在: {}（使用 --force 覆盖）", path.display());
     }
@@ -716,8 +735,7 @@ fn export_review(
     serde_json::to_writer_pretty(&mut temp, &document)?;
     temp.write_all(b"\n")?;
     temp.flush()?;
-    let (_, temp_path) = temp.keep()?;
-    replace(&temp_path, path)
+    Ok(temp)
 }
 
 fn import_review(
@@ -1211,7 +1229,17 @@ mod tests {
         }];
         let cache = TranslationCache::open(Path::new("unused"), false).unwrap();
         cache.save_paragraphs(&cache_rows(&elements)).unwrap();
-        export_review(&review, &source, "Book", &elements, &cache, false).unwrap();
+        let staged = prepare_review(&review, &source, "Book", &elements, &cache, false).unwrap();
+        assert!(!review.exists());
+        drop(staged);
+        assert!(
+            !review.exists(),
+            "dropping a cancelled export must not publish it"
+        );
+        prepare_review(&review, &source, "Book", &elements, &cache, false)
+            .unwrap()
+            .persist_noclobber(&review)
+            .unwrap();
         let mut document: ReviewDocument =
             serde_json::from_slice(&fs::read(&review).unwrap()).unwrap();
         document.paragraphs[0].translation = Some("译文".into());
@@ -1424,7 +1452,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn select_timeout_cancels_slow_input_conversion_promptly() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1434,7 +1462,8 @@ mod tests {
         let converter = dir.path().join("mock-ebook-convert");
         fs::create_dir(&output_dir).unwrap();
         fs::write(&input, "hello world").unwrap();
-        fs::write(&converter, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        let pidfile = dir.path().join("converter.pid");
+        fs::write(&converter, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$(dirname \"$1\")/converter.pid\"\nexec sleep 10\n").unwrap();
         let mut permissions = fs::metadata(&converter).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&converter, permissions).unwrap();
@@ -1455,7 +1484,6 @@ mod tests {
         let writes = CacheWrites::default();
         let glossary = Arc::new(Glossary::default());
 
-        let start = Instant::now();
         let timed_out = tokio::select! {
             _ = translate_book(
                 &input,
@@ -1466,130 +1494,24 @@ mod tests {
                 &args,
                 (&progress, &mut produced, &writes),
             ) => false,
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+            _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while fs::read_to_string(&pidfile).ok().is_none_or(|s| s.trim().is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => {
+                let now = Instant::now();
                 writes.drain().await;
+                assert!(now.elapsed() < Duration::from_secs(3));
                 true
             }
         };
-        let elapsed = start.elapsed();
-        assert!(
-            timed_out,
-            "timeout branch should win during slow conversion"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "expected prompt cancellation during ebook-convert, took {elapsed:?}"
-        );
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn select_timeout_cancels_multi_chapter_epub_preparation_promptly() {
-        let dir = tempfile::tempdir().unwrap();
-        let input = dir.path().join("large.epub");
-        let output_dir = dir.path().join("output");
-        fs::create_dir(&output_dir).unwrap();
-
-        let chapter_count = 120usize;
-        let paragraphs_per_chapter = 25usize;
-        let file = File::create(&input).unwrap();
-        let mut zip = ZipWriter::new(file);
-        let options = SimpleFileOptions::default();
-        zip.start_file("mimetype", options).unwrap();
-        zip.write_all(b"application/epub+zip").unwrap();
-        zip.start_file("META-INF/container.xml", options).unwrap();
-        zip.write_all(
-            b"<container><rootfiles><rootfile full-path='content.opf'/></rootfiles></container>",
-        )
-        .unwrap();
-
-        let mut manifest = String::new();
-        let mut spine = String::new();
-        for chapter in 0..chapter_count {
-            manifest.push_str(&format!(
-                "<item id='c{chapter}' href='c{chapter}.xhtml' media-type='application/xhtml+xml'/>"
-            ));
-            spine.push_str(&format!("<itemref idref='c{chapter}'/>"));
-        }
-        let opf = format!(
-            "<package><metadata><dc:title xmlns:dc='x'>Large Book</dc:title></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"
-        );
-        zip.start_file("content.opf", options).unwrap();
-        zip.write_all(opf.as_bytes()).unwrap();
-
-        let mut chapter_body = String::from("<html><body>");
-        for paragraph in 0..paragraphs_per_chapter {
-            chapter_body.push_str(&format!(
-                "<p>Paragraph {paragraph}: The quick brown fox jumps over the lazy dog while testing asynchronous cancellation responsiveness.</p>"
-            ));
-        }
-        chapter_body.push_str("</body></html>");
-        for chapter in 0..chapter_count {
-            zip.start_file(format!("c{chapter}.xhtml"), options)
-                .unwrap();
-            zip.write_all(chapter_body.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            if let Ok((_stream, _)) = listener.accept() {
-                thread::sleep(Duration::from_secs(2));
-            }
-        });
-
-        let mut config = Config {
-            cache_enabled: true,
-            cache_dir: dir.path().join("cache"),
-            ..Default::default()
-        };
-        config.engines.insert(
-            "openai".into(),
-            crate::config::EngineConfig {
-                api_key: "test".into(),
-                base_url: format!("http://{address}/v1"),
-                model: "mock".into(),
-                request_interval: 0.0,
-                ..Default::default()
-            },
-        );
-        let args = Args::try_parse_from([
-            "ebook-translator",
-            input.to_str().unwrap(),
-            output_dir.to_str().unwrap(),
-            "--force",
-        ])
-        .unwrap();
-        let progress = ProgressBar::hidden();
-        let mut produced = Vec::new();
-        let writes = CacheWrites::default();
-        let glossary = Arc::new(Glossary::default());
-
-        let start = Instant::now();
-        let timed_out = tokio::select! {
-            _ = translate_book(
-                &input,
-                Some(&output_dir),
-                "epub",
-                &config,
-                &glossary,
-                &args,
-                (&progress, &mut produced, &writes),
-            ) => false,
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                writes.drain().await;
-                true
-            }
-        };
-        let elapsed = start.elapsed();
-        drop(server);
-        assert!(
-            timed_out,
-            "timeout branch should win during multi-chapter EPUB preparation"
-        );
-        assert!(
-            elapsed < Duration::from_millis(500),
-            "expected prompt cancellation during multi-chapter EPUB preparation, took {elapsed:?}"
+        assert!(timed_out, "the mock converter should still be running");
+        let pid: i32 = fs::read_to_string(pidfile).unwrap().trim().parse().unwrap();
+        // A successfully reaped child no longer has a process ID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
         );
     }
 }

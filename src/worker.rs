@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -95,16 +95,21 @@ impl RateLimiter {
 }
 
 /// Dropping a Tokio blocking task's join handle does not stop its SQLite transaction.
-/// One fence per book keeps Ctrl+C and timeout from racing already-submitted commits.
+/// The same per-book fence also lets external converters reap their process trees before exit.
 #[derive(Clone, Default)]
-pub struct CacheWrites(Arc<RwLock<()>>);
+pub struct CacheWrites(Arc<RwLock<()>>, Arc<AtomicBool>);
 
 impl CacheWrites {
     pub async fn acquire(&self) -> OwnedRwLockReadGuard<()> {
         self.0.clone().read_owned().await
     }
 
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.1.clone()
+    }
+
     pub async fn drain(&self) {
+        self.1.store(true, Ordering::Release);
         drop(self.0.write().await);
     }
 }
