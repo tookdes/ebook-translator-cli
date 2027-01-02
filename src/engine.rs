@@ -379,13 +379,16 @@ impl Engine {
                 );
             }
             // 网络分块边界可能落在多字节 UTF-8 序列中间,残缺尾部留在 buf 等下一块。
+            let previous_len = pending.len();
             buf.extend_from_slice(&chunk);
             drain_valid_utf8(&mut buf, &mut pending)?;
-            while let Some(pos) = pending.find('\n') {
-                let line = pending[..pos].trim_end_matches('\r').trim().to_owned();
-                pending.drain(..=pos);
-                parse_sse_line(self.kind, &line, &mut output, &mut completed)?;
-            }
+            drain_sse_lines(
+                self.kind,
+                &mut pending,
+                previous_len,
+                &mut output,
+                &mut completed,
+            )?;
         }
         if !buf.is_empty() {
             bail!("API 流式响应不是 UTF-8");
@@ -403,6 +406,28 @@ impl Engine {
         }
         Ok(output)
     }
+}
+
+fn drain_sse_lines(
+    kind: EngineKind,
+    pending: &mut String,
+    previous_len: usize,
+    output: &mut String,
+    completed: &mut bool,
+) -> Result<()> {
+    // Bytes before previous_len were already scanned. A long event arriving
+    // over many short network chunks should never rescan the carried line.
+    let Some(offset) = pending[previous_len..].rfind('\n') else {
+        return Ok(());
+    };
+    let last_newline = previous_len + offset;
+    let consumed = last_newline + 1;
+    for raw_line in pending[..last_newline].split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim();
+        parse_sse_line(kind, line, output, completed)?;
+    }
+    pending.drain(..consumed);
+    Ok(())
 }
 
 fn parse_sse_line(
@@ -992,5 +1017,197 @@ I'll provide only the translation as requested.我还是精神抖擞的"#;
         assert!(buf.is_empty());
         buf.push(0xFF);
         assert!(drain_valid_utf8(&mut buf, &mut pending).is_err());
+    }
+
+    #[test]
+    fn drain_sse_lines_parses_coalesced_openai_chunk() {
+        let mut pending = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你\"}}]}\n",
+            "\n",
+            "event: ping\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"好\"}}]}\n",
+            "\n",
+            "data: [DONE]\n",
+            "\n",
+        )
+        .to_owned();
+        let mut output = String::new();
+        let mut completed = false;
+
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+
+        assert_eq!(output, "你好");
+        assert!(completed);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn drain_sse_lines_parses_coalesced_claude_chunk_with_crlf() {
+        let mut pending = concat!(
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"Hello\"}}\r\n",
+            "\r\n",
+            "event: content_block_delta\r\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\" world\"}}\r\n",
+            "\r\n",
+            "event: message_stop\r\n",
+            "data: {\"type\":\"message_stop\"}\r\n",
+            "\r\n",
+        )
+        .to_owned();
+        let mut output = String::new();
+        let mut completed = false;
+
+        drain_sse_lines(
+            EngineKind::Claude,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+
+        assert_eq!(output, "Hello world");
+        assert!(completed);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn drain_sse_lines_retains_partial_trailing_line_and_handles_no_newline() {
+        let mut pending = "data: {\"choices\":[{\"delta\":{\"content\":\"part".to_owned();
+        let mut output = String::new();
+        let mut completed = false;
+
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(
+            pending,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"part"
+        );
+        assert!(output.is_empty());
+        assert!(!completed);
+
+        pending.push_str("1\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"part");
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(output, "part1");
+        assert_eq!(
+            pending,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"part"
+        );
+        assert!(!completed);
+
+        pending.push_str("2\"}}]}\ndata: [DONE]\n");
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(output, "part1part2");
+        assert!(completed);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn drain_sse_lines_propagates_invalid_json_error() {
+        let mut pending = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n",
+            "data: {invalid json}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"unreachable\"}}]}\n",
+        )
+        .to_owned();
+        let mut output = String::new();
+        let mut completed = false;
+
+        let err = drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .expect_err("无效 JSON 应当报错");
+        assert!(err.to_string().contains("API 流式响应 JSON 无效"));
+        assert_eq!(output, "ok");
+        assert!(!completed);
+    }
+
+    #[test]
+    fn drain_sse_lines_handles_large_coalesced_chunk() {
+        let block = concat!(
+            ": keepalive padding to make each SSE line roughly one hundred bytes long for this fixture\n",
+            "event: content_block_delta_padding_for_realistic_sse_framing_overhead_test_line_length_check_00001\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n",
+            "\n",
+        );
+        let mut pending = block.repeat(5_000);
+        pending.push_str("data: [DO");
+        let mut output = String::new();
+        let mut completed = false;
+        drain_sse_lines(
+            EngineKind::OpenAi,
+            &mut pending,
+            0,
+            &mut output,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(output, "a".repeat(5_000));
+        assert_eq!(pending, "data: [DO");
+        assert!(!completed);
+    }
+
+    #[test]
+    fn fragmented_sse_reads_match_coalesced_utf8_input() {
+        let raw = concat!(
+            ": padding\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"早上好 🌤\"}}]}\r\n",
+            "\r\n",
+            "data: [DONE]\n",
+            ": 尾部",
+        );
+        for width in 1..=raw.len() {
+            let (mut pending, mut output, mut buf) = (String::new(), String::new(), Vec::new());
+            let mut completed = false;
+            for chunk in raw.as_bytes().chunks(width) {
+                let previous_len = pending.len();
+                buf.extend_from_slice(chunk);
+                drain_valid_utf8(&mut buf, &mut pending).unwrap();
+                drain_sse_lines(
+                    EngineKind::OpenAi,
+                    &mut pending,
+                    previous_len,
+                    &mut output,
+                    &mut completed,
+                )
+                .unwrap();
+            }
+            assert!(buf.is_empty());
+            assert!(completed);
+            assert_eq!(output, "早上好 🌤");
+            assert_eq!(pending, ": 尾部");
+        }
     }
 }
