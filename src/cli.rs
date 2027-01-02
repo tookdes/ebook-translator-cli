@@ -376,16 +376,24 @@ async fn translate_book(
     let convert_input = input.to_owned();
     let converter = config.ebook_convert_path.clone();
     let encoding = (!config.input_encoding.is_empty()).then(|| config.input_encoding.clone());
-    let converted =
-        convert_to_epub(&convert_input, &converter, encoding.as_deref()).context("格式转换失败")?;
+    let converted = tokio::task::spawn_blocking(move || {
+        convert_to_epub(&convert_input, &converter, encoding.as_deref())
+    })
+    .await
+    .context("格式转换任务异常结束")?
+    .context("格式转换失败")?;
     let epub_path = converted.path.clone();
     let extraction_config = config.clone();
     let (elements, meta) =
-        extract_from_epub(&epub_path, &extraction_config).context("EPUB 解析失败")?;
+        tokio::task::spawn_blocking(move || extract_from_epub(&epub_path, &extraction_config))
+            .await
+            .context("EPUB 解析任务异常结束")?
+            .context("EPUB 解析失败")?;
     if elements.is_empty() {
         eprintln!("  未找到可翻译内容: {}", input.display());
         return Ok(false);
     }
+    let elements = Arc::new(elements);
     let original_title = if meta.title.is_empty() {
         input
             .file_stem()
@@ -422,48 +430,88 @@ async fn translate_book(
     } else {
         None
     };
-    let cache_key = cache_key(input, &elements, config, glossary)?;
+    let key_input = input.to_owned();
+    let key_elements = elements.clone();
+    let key_config = config.clone();
+    let key_glossary = glossary.clone();
+    let cache_key = tokio::task::spawn_blocking(move || {
+        cache_key(&key_input, &key_elements, &key_config, &key_glossary)
+    })
+    .await
+    .context("缓存键计算任务异常结束")??;
     let cache_path = config
         .cache_dir
         .join("books")
         .join(format!("{cache_key}.db"));
-    let cache = Arc::new(TranslationCache::open(&cache_path, config.cache_enabled)?);
-    cache.set_info("title", &original_title)?;
-    cache.set_info("engine", &config.engine)?;
-    cache.set_info("target_lang", &config.target_lang)?;
-    cache.set_info("source", &input.canonicalize()?.display().to_string())?;
-    cache.save_paragraphs(&cache_rows(&elements))?;
-    if let Some(path) = &args.review_import {
-        import_review(
-            path,
-            input,
-            &elements,
-            &cache,
-            &config.engine,
-            &config.target_lang,
-        )?;
-    }
-    if args.retranslate_all {
-        let cleared = cache.clear_all_translations()?;
-        eprintln!("  全量重翻译: 已清除 {cleared} 段缓存");
-    }
-    if !config.retranslate_file.is_empty() && !config.retranslate_start.is_empty() {
-        retranslate(&cache, config)?;
-    }
+    let prep_input = input.to_owned();
+    let prep_elements = elements.clone();
+    let prep_title = original_title.clone();
+    let prep_config = config.clone();
+    let review_import = args.review_import.clone();
+    let retranslate_all = args.retranslate_all;
+    let pending = writes.acquire().await;
+    let cache = tokio::task::spawn_blocking(move || -> Result<Arc<TranslationCache>> {
+        let _pending = pending;
+        let cache = Arc::new(TranslationCache::open(
+            &cache_path,
+            prep_config.cache_enabled,
+        )?);
+        cache.set_info("title", &prep_title)?;
+        cache.set_info("engine", &prep_config.engine)?;
+        cache.set_info("target_lang", &prep_config.target_lang)?;
+        cache.set_info("source", &prep_input.canonicalize()?.display().to_string())?;
+        cache.save_paragraphs(&cache_rows(&prep_elements))?;
+        if let Some(path) = review_import {
+            import_review(
+                &path,
+                &prep_input,
+                &prep_elements,
+                &cache,
+                &prep_config.engine,
+                &prep_config.target_lang,
+            )?;
+        }
+        if retranslate_all {
+            let cleared = cache.clear_all_translations()?;
+            eprintln!("  全量重翻译: 已清除 {cleared} 段缓存");
+        }
+        if !prep_config.retranslate_file.is_empty() && !prep_config.retranslate_start.is_empty() {
+            retranslate(&cache, &prep_config)?;
+        }
+        Ok(cache)
+    })
+    .await
+    .context("缓存准备任务异常结束")??;
     if let Some(path) = &args.review_export {
-        export_review(
-            path,
-            input,
-            &select_title(config, &original_title, None),
-            &elements,
-            &cache,
-            args.force,
-        )?;
+        let export_path = path.clone();
+        let export_input = input.to_owned();
+        let export_title = select_title(config, &original_title, None);
+        let export_elements = elements.clone();
+        let export_cache = cache.clone();
+        let force = args.force;
+        tokio::task::spawn_blocking(move || {
+            export_review(
+                &export_path,
+                &export_input,
+                &export_title,
+                &export_elements,
+                &export_cache,
+                force,
+            )
+        })
+        .await
+        .context("校审导出任务异常结束")??;
         eprintln!("  已导出校审文件: {}", path.display());
         return Ok(true);
     }
-    let mut untranslated = cache.untranslated()?;
-    let (already, total) = cache.counts()?;
+    let query_cache = cache.clone();
+    let (mut untranslated, already, total) = tokio::task::spawn_blocking(move || {
+        let untranslated = query_cache.untranslated()?;
+        let (already, total) = query_cache.counts()?;
+        Ok::<_, anyhow::Error>((untranslated, already, total))
+    })
+    .await
+    .context("缓存查询任务异常结束")??;
     if config.test_enabled && config.test_num > 0 {
         untranslated.truncate(config.test_num);
     }
@@ -503,7 +551,10 @@ async fn translate_book(
             return Ok(false);
         }
     }
-    let all = cache.all()?;
+    let all_cache = cache.clone();
+    let all = tokio::task::spawn_blocking(move || all_cache.all())
+        .await
+        .context("缓存读取任务异常结束")??;
     let missing = all.iter().filter(|x| x.translation.is_none()).count();
     if missing > 0 && !config.skip_failed {
         return Ok(false);
@@ -1370,5 +1421,175 @@ mod tests {
             .unwrap();
         assert!(html.contains("你好"));
         assert!(html.contains("et-translation"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn select_timeout_cancels_slow_input_conversion_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("book.txt");
+        let output_dir = dir.path().join("output");
+        let converter = dir.path().join("mock-ebook-convert");
+        fs::create_dir(&output_dir).unwrap();
+        fs::write(&input, "hello world").unwrap();
+        fs::write(&converter, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        let mut permissions = fs::metadata(&converter).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&converter, permissions).unwrap();
+
+        let config = Config {
+            ebook_convert_path: converter,
+            cache_enabled: false,
+            ..Default::default()
+        };
+        let args = Args::try_parse_from([
+            "ebook-translator",
+            input.to_str().unwrap(),
+            output_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let progress = ProgressBar::hidden();
+        let mut produced = Vec::new();
+        let writes = CacheWrites::default();
+        let glossary = Arc::new(Glossary::default());
+
+        let start = Instant::now();
+        let timed_out = tokio::select! {
+            _ = translate_book(
+                &input,
+                Some(&output_dir),
+                "epub",
+                &config,
+                &glossary,
+                &args,
+                (&progress, &mut produced, &writes),
+            ) => false,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                writes.drain().await;
+                true
+            }
+        };
+        let elapsed = start.elapsed();
+        assert!(
+            timed_out,
+            "timeout branch should win during slow conversion"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt cancellation during ebook-convert, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn select_timeout_cancels_multi_chapter_epub_preparation_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("large.epub");
+        let output_dir = dir.path().join("output");
+        fs::create_dir(&output_dir).unwrap();
+
+        let chapter_count = 120usize;
+        let paragraphs_per_chapter = 25usize;
+        let file = File::create(&input).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        zip.start_file("mimetype", options).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.start_file("META-INF/container.xml", options).unwrap();
+        zip.write_all(
+            b"<container><rootfiles><rootfile full-path='content.opf'/></rootfiles></container>",
+        )
+        .unwrap();
+
+        let mut manifest = String::new();
+        let mut spine = String::new();
+        for chapter in 0..chapter_count {
+            manifest.push_str(&format!(
+                "<item id='c{chapter}' href='c{chapter}.xhtml' media-type='application/xhtml+xml'/>"
+            ));
+            spine.push_str(&format!("<itemref idref='c{chapter}'/>"));
+        }
+        let opf = format!(
+            "<package><metadata><dc:title xmlns:dc='x'>Large Book</dc:title></metadata><manifest>{manifest}</manifest><spine>{spine}</spine></package>"
+        );
+        zip.start_file("content.opf", options).unwrap();
+        zip.write_all(opf.as_bytes()).unwrap();
+
+        let mut chapter_body = String::from("<html><body>");
+        for paragraph in 0..paragraphs_per_chapter {
+            chapter_body.push_str(&format!(
+                "<p>Paragraph {paragraph}: The quick brown fox jumps over the lazy dog while testing asynchronous cancellation responsiveness.</p>"
+            ));
+        }
+        chapter_body.push_str("</body></html>");
+        for chapter in 0..chapter_count {
+            zip.start_file(format!("c{chapter}.xhtml"), options)
+                .unwrap();
+            zip.write_all(chapter_body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                thread::sleep(Duration::from_secs(2));
+            }
+        });
+
+        let mut config = Config {
+            cache_enabled: true,
+            cache_dir: dir.path().join("cache"),
+            ..Default::default()
+        };
+        config.engines.insert(
+            "openai".into(),
+            crate::config::EngineConfig {
+                api_key: "test".into(),
+                base_url: format!("http://{address}/v1"),
+                model: "mock".into(),
+                request_interval: 0.0,
+                ..Default::default()
+            },
+        );
+        let args = Args::try_parse_from([
+            "ebook-translator",
+            input.to_str().unwrap(),
+            output_dir.to_str().unwrap(),
+            "--force",
+        ])
+        .unwrap();
+        let progress = ProgressBar::hidden();
+        let mut produced = Vec::new();
+        let writes = CacheWrites::default();
+        let glossary = Arc::new(Glossary::default());
+
+        let start = Instant::now();
+        let timed_out = tokio::select! {
+            _ = translate_book(
+                &input,
+                Some(&output_dir),
+                "epub",
+                &config,
+                &glossary,
+                &args,
+                (&progress, &mut produced, &writes),
+            ) => false,
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                writes.drain().await;
+                true
+            }
+        };
+        let elapsed = start.elapsed();
+        drop(server);
+        assert!(
+            timed_out,
+            "timeout branch should win during multi-chapter EPUB preparation"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt cancellation during multi-chapter EPUB preparation, took {elapsed:?}"
+        );
     }
 }
