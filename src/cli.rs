@@ -376,16 +376,28 @@ async fn translate_book(
     let convert_input = input.to_owned();
     let converter = config.ebook_convert_path.clone();
     let encoding = (!config.input_encoding.is_empty()).then(|| config.input_encoding.clone());
-    let converted =
-        convert_to_epub(&convert_input, &converter, encoding.as_deref()).context("格式转换失败")?;
-    let epub_path = converted.path.clone();
+    let pending = writes.acquire().await;
+    let cancelled = writes.cancellation();
+    let converted = tokio::task::spawn_blocking(move || {
+        let _pending = pending;
+        convert_to_epub(&convert_input, &converter, encoding.as_deref(), &cancelled)
+    })
+    .await
+    .context("格式转换任务异常结束")?
+    .context("格式转换失败")?;
     let extraction_config = config.clone();
-    let (elements, meta) =
-        extract_from_epub(&epub_path, &extraction_config).context("EPUB 解析失败")?;
+    let (converted, elements, meta) = tokio::task::spawn_blocking(move || {
+        let (elements, meta) =
+            extract_from_epub(&converted.path, &extraction_config).context("EPUB 解析失败")?;
+        Ok::<_, anyhow::Error>((converted, elements, meta))
+    })
+    .await
+    .context("EPUB 解析任务异常结束")??;
     if elements.is_empty() {
         eprintln!("  未找到可翻译内容: {}", input.display());
         return Ok(false);
     }
+    let elements = Arc::new(elements);
     let original_title = if meta.title.is_empty() {
         input
             .file_stem()
@@ -422,48 +434,94 @@ async fn translate_book(
     } else {
         None
     };
-    let cache_key = cache_key(input, &elements, config, glossary)?;
+    let key_input = input.to_owned();
+    let key_elements = elements.clone();
+    let key_config = config.clone();
+    let key_glossary = glossary.clone();
+    let cache_key = tokio::task::spawn_blocking(move || {
+        cache_key(&key_input, &key_elements, &key_config, &key_glossary)
+    })
+    .await
+    .context("缓存键计算任务异常结束")??;
     let cache_path = config
         .cache_dir
         .join("books")
         .join(format!("{cache_key}.db"));
-    let cache = Arc::new(TranslationCache::open(&cache_path, config.cache_enabled)?);
-    cache.set_info("title", &original_title)?;
-    cache.set_info("engine", &config.engine)?;
-    cache.set_info("target_lang", &config.target_lang)?;
-    cache.set_info("source", &input.canonicalize()?.display().to_string())?;
-    cache.save_paragraphs(&cache_rows(&elements))?;
-    if let Some(path) = &args.review_import {
-        import_review(
-            path,
-            input,
-            &elements,
-            &cache,
-            &config.engine,
-            &config.target_lang,
-        )?;
-    }
-    if args.retranslate_all {
-        let cleared = cache.clear_all_translations()?;
-        eprintln!("  全量重翻译: 已清除 {cleared} 段缓存");
-    }
-    if !config.retranslate_file.is_empty() && !config.retranslate_start.is_empty() {
-        retranslate(&cache, config)?;
-    }
+    let prep_input = input.to_owned();
+    let prep_elements = elements.clone();
+    let prep_title = original_title.clone();
+    let prep_config = config.clone();
+    let review_import = args.review_import.clone();
+    let retranslate_all = args.retranslate_all;
+    let pending = writes.acquire().await;
+    let cache = tokio::task::spawn_blocking(move || -> Result<Arc<TranslationCache>> {
+        let _pending = pending;
+        let cache = Arc::new(TranslationCache::open(
+            &cache_path,
+            prep_config.cache_enabled,
+        )?);
+        cache.set_info("title", &prep_title)?;
+        cache.set_info("engine", &prep_config.engine)?;
+        cache.set_info("target_lang", &prep_config.target_lang)?;
+        cache.set_info("source", &prep_input.canonicalize()?.display().to_string())?;
+        cache.save_paragraphs(&cache_rows(&prep_elements))?;
+        if let Some(path) = review_import {
+            import_review(
+                &path,
+                &prep_input,
+                &prep_elements,
+                &cache,
+                &prep_config.engine,
+                &prep_config.target_lang,
+            )?;
+        }
+        if retranslate_all {
+            let cleared = cache.clear_all_translations()?;
+            eprintln!("  全量重翻译: 已清除 {cleared} 段缓存");
+        }
+        if !prep_config.retranslate_file.is_empty() && !prep_config.retranslate_start.is_empty() {
+            retranslate(&cache, &prep_config)?;
+        }
+        Ok(cache)
+    })
+    .await
+    .context("缓存准备任务异常结束")??;
     if let Some(path) = &args.review_export {
-        export_review(
-            path,
-            input,
-            &select_title(config, &original_title, None),
-            &elements,
-            &cache,
-            args.force,
-        )?;
+        let export_path = path.clone();
+        let export_input = input.to_owned();
+        let export_title = select_title(config, &original_title, None);
+        let export_elements = elements.clone();
+        let export_cache = cache.clone();
+        let force = args.force;
+        let staged = tokio::task::spawn_blocking(move || {
+            prepare_review(
+                &export_path,
+                &export_input,
+                &export_title,
+                &export_elements,
+                &export_cache,
+                force,
+            )
+        })
+        .await
+        .context("校审导出任务异常结束")??;
+        // Cancellation drops the staged file instead of publishing a late or partial export.
+        if force {
+            staged.persist(path)?;
+        } else {
+            staged.persist_noclobber(path)?;
+        }
         eprintln!("  已导出校审文件: {}", path.display());
         return Ok(true);
     }
-    let mut untranslated = cache.untranslated()?;
-    let (already, total) = cache.counts()?;
+    let query_cache = cache.clone();
+    let (mut untranslated, already, total) = tokio::task::spawn_blocking(move || {
+        let untranslated = query_cache.untranslated()?;
+        let (already, total) = query_cache.counts()?;
+        Ok::<_, anyhow::Error>((untranslated, already, total))
+    })
+    .await
+    .context("缓存查询任务异常结束")??;
     if config.test_enabled && config.test_num > 0 {
         untranslated.truncate(config.test_num);
     }
@@ -503,7 +561,10 @@ async fn translate_book(
             return Ok(false);
         }
     }
-    let all = cache.all()?;
+    let all_cache = cache.clone();
+    let all = tokio::task::spawn_blocking(move || all_cache.all())
+        .await
+        .context("缓存读取任务异常结束")??;
     let missing = all.iter().filter(|x| x.translation.is_none()).count();
     if missing > 0 && !config.skip_failed {
         return Ok(false);
@@ -532,54 +593,63 @@ async fn translate_book(
         .suffix(".epub")
         .tempfile_in(output_dir)?
         .into_temp_path();
-    let write_input = converted.path.clone();
-    let write_output = translated_path.to_path_buf();
     let write_config = config.clone();
     let write_title = final_title.clone();
     let expected_count = translations.len();
-    tokio::task::spawn_blocking(move || {
+    let translated_path = tokio::task::spawn_blocking(move || {
         write_translated_epub(
-            &write_input,
-            &write_output,
+            &converted.path,
+            &translated_path,
             &translations,
             &write_config,
             expected_count,
             &write_title,
-        )
+        )?;
+        Ok::<_, anyhow::Error>(translated_path)
     })
     .await
     .context("EPUB 写出任务异常结束")??;
     if output_format == "epub" {
         replace(&translated_path, &output)?;
-        produced_outputs.push(output.clone());
-    } else if let Err(error) = {
-        let convert_input = translated_path.to_path_buf();
-        let convert_output = output.clone();
-        let output_format = output_format.to_owned();
+    } else {
+        let format = output_format.to_owned();
         let converter = config.ebook_convert_path.clone();
-        tokio::task::spawn_blocking(move || {
-            convert(
-                &convert_input,
-                &convert_output,
-                &output_format,
+        let cancelled = writes.cancellation();
+        let pending = writes.acquire().await;
+        let staged = Builder::new()
+            .prefix(".et-output-")
+            .suffix(&format!(".{format}"))
+            .tempfile_in(output_dir)?
+            .into_temp_path();
+        let (translated_path, result) = tokio::task::spawn_blocking(move || {
+            let _pending = pending;
+            let result = convert(
+                &translated_path,
+                &staged,
+                &format,
                 &converter,
                 None,
-            )
+                &cancelled,
+            );
+            (translated_path, result.map(|()| staged))
         })
         .await
-        .context("输出转换任务异常结束")?
-    } {
-        let fallback = fallback_epub(&output, input);
-        replace(&translated_path, &fallback)?;
-        produced_outputs.push(fallback.clone());
-        eprintln!(
-            "输出转换失败({error:#})，已回退保存为 EPUB: {}",
-            fallback.display()
-        );
-        return Ok(false);
-    } else {
-        produced_outputs.push(output.clone());
+        .context("输出转换任务异常结束")?;
+        match result {
+            Ok(staged) => replace(&staged, &output)?,
+            Err(error) => {
+                let fallback = fallback_epub(&output, input);
+                replace(&translated_path, &fallback)?;
+                produced_outputs.push(fallback.clone());
+                eprintln!(
+                    "输出转换失败({error:#})，已回退保存为 EPUB: {}",
+                    fallback.display()
+                );
+                return Ok(false);
+            }
+        }
     }
+    produced_outputs.push(output.clone());
     log(
         "INFO",
         &format!("处理完成: {} -> {}", input.display(), output.display()),
@@ -621,14 +691,14 @@ fn retranslate(cache: &TranslationCache, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn export_review(
+fn prepare_review(
     path: &Path,
     input: &Path,
     title: &str,
     elements: &[ExtractedElement],
     cache: &TranslationCache,
     force: bool,
-) -> Result<()> {
+) -> Result<tempfile::NamedTempFile> {
     if path.exists() && !force {
         bail!("校审文件已存在: {}（使用 --force 覆盖）", path.display());
     }
@@ -665,8 +735,7 @@ fn export_review(
     serde_json::to_writer_pretty(&mut temp, &document)?;
     temp.write_all(b"\n")?;
     temp.flush()?;
-    let (_, temp_path) = temp.keep()?;
-    replace(&temp_path, path)
+    Ok(temp)
 }
 
 fn import_review(
@@ -1160,7 +1229,17 @@ mod tests {
         }];
         let cache = TranslationCache::open(Path::new("unused"), false).unwrap();
         cache.save_paragraphs(&cache_rows(&elements)).unwrap();
-        export_review(&review, &source, "Book", &elements, &cache, false).unwrap();
+        let staged = prepare_review(&review, &source, "Book", &elements, &cache, false).unwrap();
+        assert!(!review.exists());
+        drop(staged);
+        assert!(
+            !review.exists(),
+            "dropping a cancelled export must not publish it"
+        );
+        prepare_review(&review, &source, "Book", &elements, &cache, false)
+            .unwrap()
+            .persist_noclobber(&review)
+            .unwrap();
         let mut document: ReviewDocument =
             serde_json::from_slice(&fs::read(&review).unwrap()).unwrap();
         document.paragraphs[0].translation = Some("译文".into());
@@ -1370,5 +1449,69 @@ mod tests {
             .unwrap();
         assert!(html.contains("你好"));
         assert!(html.contains("et-translation"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn select_timeout_cancels_slow_input_conversion_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("book.txt");
+        let output_dir = dir.path().join("output");
+        let converter = dir.path().join("mock-ebook-convert");
+        fs::create_dir(&output_dir).unwrap();
+        fs::write(&input, "hello world").unwrap();
+        let pidfile = dir.path().join("converter.pid");
+        fs::write(&converter, "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"$(dirname \"$1\")/converter.pid\"\nexec sleep 10\n").unwrap();
+        let mut permissions = fs::metadata(&converter).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&converter, permissions).unwrap();
+
+        let config = Config {
+            ebook_convert_path: converter,
+            cache_enabled: false,
+            ..Default::default()
+        };
+        let args = Args::try_parse_from([
+            "ebook-translator",
+            input.to_str().unwrap(),
+            output_dir.to_str().unwrap(),
+        ])
+        .unwrap();
+        let progress = ProgressBar::hidden();
+        let mut produced = Vec::new();
+        let writes = CacheWrites::default();
+        let glossary = Arc::new(Glossary::default());
+
+        let timed_out = tokio::select! {
+            _ = translate_book(
+                &input,
+                Some(&output_dir),
+                "epub",
+                &config,
+                &glossary,
+                &args,
+                (&progress, &mut produced, &writes),
+            ) => false,
+            _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while fs::read_to_string(&pidfile).ok().is_none_or(|s| s.trim().is_empty()) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => {
+                let now = Instant::now();
+                writes.drain().await;
+                assert!(now.elapsed() < Duration::from_secs(3));
+                true
+            }
+        };
+        assert!(timed_out, "the mock converter should still be running");
+        let pid: i32 = fs::read_to_string(pidfile).unwrap().trim().parse().unwrap();
+        // A successfully reaped child no longer has a process ID.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
     }
 }

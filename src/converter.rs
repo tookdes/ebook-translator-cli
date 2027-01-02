@@ -4,7 +4,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -55,7 +56,9 @@ pub fn convert(
     output_format: &str,
     custom: &Path,
     input_encoding: Option<&str>,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
+    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "转换已取消");
     let input_format = input
         .extension()
         .and_then(|x| x.to_str())
@@ -75,7 +78,14 @@ pub fn convert(
             Err(error) => native_error = Some(error),
         }
     }
-    if let Err(error) = ebook_convert(input, output, output_format, custom, input_encoding) {
+    if let Err(error) = ebook_convert(
+        input,
+        output,
+        output_format,
+        custom,
+        input_encoding,
+        cancelled,
+    ) {
         if let Some(native_error) = native_error {
             bail!(
                 "内置 MOBI/AZW3 转换失败，ebook-convert 回退也失败。\n\n内置转换错误: {native_error:#}\n\nebook-convert 错误: {error:#}"
@@ -90,6 +100,7 @@ pub fn convert_to_epub(
     input: &Path,
     custom: &Path,
     input_encoding: Option<&str>,
+    cancelled: &AtomicBool,
 ) -> Result<ConvertedEpub> {
     if input
         .extension()
@@ -104,7 +115,7 @@ pub fn convert_to_epub(
     let owner = tempfile::Builder::new().prefix("et_epub_").tempdir()?;
     let stem = input.file_stem().and_then(|x| x.to_str()).unwrap_or("book");
     let path = owner.path().join(format!("{stem}.epub"));
-    convert(input, &path, "epub", custom, input_encoding)?;
+    convert(input, &path, "epub", custom, input_encoding, cancelled)?;
     Ok(ConvertedEpub {
         path,
         _owner: Some(owner),
@@ -171,6 +182,7 @@ pub fn ebook_convert(
     output_format: &str,
     custom: &Path,
     input_encoding: Option<&str>,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
     let binary = find_ebook_convert(custom)?;
     if let Some(parent) = output.parent() {
@@ -198,18 +210,27 @@ pub fn ebook_convert(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    anyhow::ensure!(!cancelled.load(Ordering::Acquire), "转换已取消");
     let mut child = command
         .spawn()
         .with_context(|| format!("无法运行 ebook-convert: {}", binary.display()))?;
-    let status = match child.wait_timeout(Duration::from_secs(300)) {
-        Err(error) => {
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if cancelled.load(Ordering::Acquire) || left.is_zero() {
             kill_process_tree(&mut child);
-            return Err(error.into());
-        }
-        Ok(Some(status)) => status,
-        Ok(None) => {
-            kill_process_tree(&mut child);
+            if cancelled.load(Ordering::Acquire) {
+                bail!("转换已取消");
+            }
             bail!("ebook-convert 超时 (300秒): {}", input.display());
+        }
+        match child.wait_timeout(left.min(Duration::from_millis(50))) {
+            Ok(Some(status)) => break status,
+            Ok(None) => continue,
+            Err(error) => {
+                kill_process_tree(&mut child);
+                return Err(error.into());
+            }
         }
     };
     let stderr = fs::read(stderr.path()).unwrap_or_default();
@@ -347,7 +368,15 @@ mod tests {
         let mut permissions = fs::metadata(&binary).unwrap().permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&binary, permissions).unwrap();
-        ebook_convert(&input, &output, "epub", &binary, Some("GBK")).unwrap();
+        ebook_convert(
+            &input,
+            &output,
+            "epub",
+            &binary,
+            Some("GBK"),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let arguments = fs::read_to_string(arguments).unwrap();
         assert!(arguments.contains("--input-encoding\nGBK\n"));
         assert_eq!(fs::read_to_string(output).unwrap(), "book");

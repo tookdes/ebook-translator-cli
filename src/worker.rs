@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -11,7 +11,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use rand::RngExt;
 use regex::Regex;
-use tokio::sync::{Mutex, RwLock, Semaphore, watch};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore, watch};
 
 use crate::{
     cache::{Paragraph, TranslationCache},
@@ -95,12 +95,21 @@ impl RateLimiter {
 }
 
 /// Dropping a Tokio blocking task's join handle does not stop its SQLite transaction.
-/// One fence per book keeps Ctrl+C and timeout from racing already-submitted commits.
+/// The same per-book fence also lets external converters reap their process trees before exit.
 #[derive(Clone, Default)]
-pub struct CacheWrites(Arc<RwLock<()>>);
+pub struct CacheWrites(Arc<RwLock<()>>, Arc<AtomicBool>);
 
 impl CacheWrites {
+    pub async fn acquire(&self) -> OwnedRwLockReadGuard<()> {
+        self.0.clone().read_owned().await
+    }
+
+    pub fn cancellation(&self) -> Arc<AtomicBool> {
+        self.1.clone()
+    }
+
     pub async fn drain(&self) {
+        self.1.store(true, Ordering::Release);
         drop(self.0.write().await);
     }
 }
@@ -389,7 +398,7 @@ impl TranslationWorker {
             .collect::<Option<Vec<_>>>()
             .ok_or_else(|| anyhow!("合并翻译缺少段落或返回空译文"))?;
         let cache = self.cache.clone();
-        let pending = self.writes.0.clone().read_owned().await;
+        let pending = self.writes.acquire().await;
         tokio::task::spawn_blocking(move || {
             let _pending = pending;
             cache.update_translations(&updates)
@@ -1645,5 +1654,29 @@ mod tests {
 
         let rows = cache.all().unwrap();
         assert!(rows[0].translation.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cache_writes_drain_waits_for_active_acquire_guard() {
+        let writes = CacheWrites::default();
+        let guard = writes.acquire().await;
+        let draining = {
+            let writes = writes.clone();
+            tokio::spawn(async move {
+                writes.drain().await;
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !draining.is_finished(),
+            "drain must wait while an acquire guard is held"
+        );
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), draining)
+            .await
+            .expect("drain should finish after guard is dropped")
+            .unwrap();
     }
 }
